@@ -67,6 +67,7 @@ export function createGatewayRuntime(options = {}) {
   });
 
   let startupTimer = null;
+  let creditWarmupTimer = null;
   let started = false;
   const log = options.logger || console;
 
@@ -79,6 +80,13 @@ export function createGatewayRuntime(options = {}) {
     const boundPort = await loopback.start();
     loopback.refreshDiscoveredModels().catch(() => {});
     scheduler.startAutoRoutines();
+
+    if (!options.skipInitialWelfare && !options.skipDiscovery) {
+      creditWarmupTimer = setTimeout(() => {
+        scheduler.syncAllCredits().catch(() => {});
+      }, 1500);
+      if (creditWarmupTimer.unref) creditWarmupTimer.unref();
+    }
 
     if (cfg.autoCheckin !== false && !options.skipInitialWelfare) {
       startupTimer = setTimeout(async () => {
@@ -100,6 +108,10 @@ export function createGatewayRuntime(options = {}) {
   }
 
   function stop() {
+    if (creditWarmupTimer) {
+      clearTimeout(creditWarmupTimer);
+      creditWarmupTimer = null;
+    }
     if (startupTimer) {
       clearTimeout(startupTimer);
       startupTimer = null;

@@ -193,11 +193,29 @@ export class Scheduler {
     if (this._stateSaveTimer.unref) this._stateSaveTimer.unref();
   }
 
-  updateAccountCredits(uid, remain = 0, expiringRemain = 0) {
+  updateAccountCredits(uid, remain = 0, expiringRemain = 0, earliestExpireAt = 0) {
     if (!uid) return;
+    const rem = Math.max(0, Number(remain || 0));
+    const exp = Math.max(0, Math.min(rem, Number(expiringRemain || 0)));
     this.accountCredits.set(uid, {
-      remain: Number(remain || 0),
-      expiringRemain: Number(expiringRemain || 0),
+      remain: rem,
+      expiringRemain: exp,
+      earliestExpireAt: exp > 0 ? Number(earliestExpireAt || 0) : 0,
+      updatedAt: Date.now()
+    });
+    this._scheduleSaveState();
+  }
+
+  deductAccountCredits(uid, credit = 0) {
+    if (!uid || !(credit > 0)) return;
+    const cur = this.accountCredits.get(uid);
+    if (!cur) return;
+    const nextRemain = Math.max(0, Number(cur.remain || 0) - Number(credit));
+    const nextExpiring = Math.max(0, Math.min(nextRemain, Number(cur.expiringRemain || 0) - Number(credit)));
+    this.accountCredits.set(uid, {
+      remain: Math.round(nextRemain * 100) / 100,
+      expiringRemain: Math.round(nextExpiring * 100) / 100,
+      earliestExpireAt: nextExpiring > 0 ? Number(cur.earliestExpireAt || 0) : 0,
       updatedAt: Date.now()
     });
     this._scheduleSaveState();
@@ -783,13 +801,33 @@ export class Scheduler {
     const now = Date.now();
     const bareModel = stripModelRealm(options.bareModel || '');
     const stickyUid = this._getStickyUid(options.sessionKey, bareModel);
+    const isFree = Boolean(options.isFree);
 
     let maxRemain = 0;
+    let hasUrgentExpiring = false;
+    let minExpireAt = 0;
     for (const acc of accounts) {
-      const c = this.accountCredits.get(acc.account.uid);
+      const uid = acc.account.uid;
+      const realm = acc.auth?.realm === 'global' ? 'global' : 'cn';
+      const c = this.accountCredits.get(uid);
       if (c && c.remain > maxRemain) maxRemain = c.remain;
+
+      if (!isFree && (!targetRealm || targetRealm === realm) && c && c.remain > 0 && c.expiringRemain > 0) {
+        const cb = this.circuitBreakers.get(uid);
+        const mb = bareModel ? this.modelBreakers.get(`${uid}::${bareModel}`) : null;
+        const cooling = (cb && now < cb.cooldownUntil) || (mb && now < mb.cooldownUntil);
+        const full = (this.inFlight.get(uid) || 0) >= this.getLimitForAccount(acc);
+        if (!cooling && !full) {
+          hasUrgentExpiring = true;
+          const expAt = Number(c.earliestExpireAt || 0);
+          if (expAt > 0 && (!minExpireAt || expAt < minExpireAt)) {
+            minExpireAt = expAt;
+          }
+        }
+      }
     }
 
+    const EXPIRING_COHORT_MS = 3600 * 1000;
     const scored = accounts.map((acc) => {
       const uid = acc.account.uid;
       const isGlobal = acc.auth?.realm === 'global';
@@ -802,48 +840,63 @@ export class Scheduler {
       // 1. 账号级冷却重罚
       const cb = this.circuitBreakers.get(uid);
       if (cb && now < cb.cooldownUntil) {
-        penalty += 100000;
+        penalty += 1000000;
       }
 
       // 2. 模型级软熔断重罚
       if (bareModel) {
         const mb = this.modelBreakers.get(`${uid}::${bareModel}`);
         if (mb && now < mb.cooldownUntil) {
-          penalty += 80000;
+          penalty += 800000;
         }
       }
 
       // 3. 槽位已满惩罚
       if (inFlight >= limit) {
-        penalty += 50000;
+        penalty += 500000;
       }
 
       // 4. 在途请求惩罚
       penalty += inFlight * 1000;
 
-      // 5. 目标域偏好匹配
+      // 5. 目标域偏好匹配（严禁跨域抢占）
       if (targetRealm && targetRealm !== realm) {
-        penalty += 5000;
+        penalty += 100000;
       }
 
-      // 6. Sticky 会话亲和奖励（保持 prompt cache 命中）
-      if (stickyUid && uid === stickyUid) {
+      // 6. 快过期积分绝对优先调度（非免费模型且目标域匹配时压倒一切常规权重与粘性）
+      const creditInfo = this.accountCredits.get(uid);
+      const hasExpiring = Boolean(creditInfo && creditInfo.remain > 0 && creditInfo.expiringRemain > 0);
+      let inUrgentCohort = false;
+      if (!isFree && hasExpiring && (!targetRealm || targetRealm === realm)) {
+        penalty -= 50000;
+        const expAt = Number(creditInfo.earliestExpireAt || 0);
+        if (minExpireAt > 0) {
+          if (expAt > 0 && expAt <= minExpireAt + EXPIRING_COHORT_MS) {
+            penalty -= 20000;
+            inUrgentCohort = true;
+          } else if (expAt > 0) {
+            const diffHours = Math.max(0, (expAt - minExpireAt) / 3600000);
+            penalty -= Math.max(0, 10000 - diffHours * 100);
+          }
+        } else {
+          inUrgentCohort = true;
+        }
+        const expRatio = Math.min(1, creditInfo.expiringRemain / creditInfo.remain);
+        penalty -= expRatio * 500;
+      }
+
+      // 7. Sticky 会话亲和奖励：当存在可用快过期积分账号时，仅奖励本身属于最紧急梯队的粘性账号
+      if (stickyUid && uid === stickyUid && (!hasUrgentExpiring || inUrgentCohort)) {
         penalty -= 500;
       }
 
-      // 7. 三因子余额与快过期积分加权：优先消耗快过期积分，平衡池内积分比例
-      const creditInfo = this.accountCredits.get(uid);
-      if (creditInfo && creditInfo.remain > 0) {
-        if (maxRemain > 0) {
-          penalty -= (creditInfo.remain / maxRemain) * 120;
-        }
-        if (creditInfo.expiringRemain > 0) {
-          const expRatio = Math.min(1, creditInfo.expiringRemain / creditInfo.remain);
-          penalty -= expRatio * 180;
-        }
+      // 8. 常规余额比例微调
+      if (creditInfo && creditInfo.remain > 0 && maxRemain > 0) {
+        penalty -= (creditInfo.remain / maxRemain) * 120;
       }
 
-      // 8. 优先活跃账号微调
+      // 9. 优先活跃账号微调
       if (uid === this.store.activeUid) {
         penalty -= 50;
       }
@@ -878,7 +931,7 @@ export class Scheduler {
       throw wafErr;
     }
 
-    const pickOpts = { sessionKey: options.sessionKey, bareModel };
+    const pickOpts = { sessionKey: options.sessionKey, bareModel, isFree: Boolean(options.isFree) };
     let candidates = this.pickCandidates(targetRealm, pickOpts);
     let lastError = null;
     const attempted = new Set();
@@ -987,6 +1040,32 @@ export class Scheduler {
   }
 
   /**
+   * 同步全池非禁用账号（包含 CN 与 global 域）实时积分与快过期额度，确保快过期调度梯队始终最新
+   */
+  async syncAllCredits() {
+    if (!this.client || typeof this.client.fetchBalance !== 'function') {
+      return { total: 0, synced: 0, failed: 0 };
+    }
+    const accounts = this.store.getAll().filter((a) => !a.disabled && a.auth?.accessToken);
+    let synced = 0;
+    let failed = 0;
+    for (const acc of accounts) {
+      const uid = acc.account?.uid;
+      if (!uid) continue;
+      try {
+        const bal = await this.client.fetchBalance(acc);
+        this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt);
+        this.reenableIfCredits(uid, bal.remain);
+        synced++;
+      } catch (_) {
+        failed++;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return { total: accounts.length, synced, failed };
+  }
+
+  /**
    * 批量刷新全部账号 Token（主动续期）
    */
   async refreshAllTokens(onlyExpiringSoon = false) {
@@ -1055,6 +1134,7 @@ export class Scheduler {
       }
       await new Promise((r) => setTimeout(r, 800));
     }
+    await this.syncAllCredits().catch(() => {});
     return results;
   }
 
@@ -1073,6 +1153,7 @@ export class Scheduler {
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
+    await this.syncAllCredits().catch(() => {});
     return results;
   }
 
@@ -1091,6 +1172,7 @@ export class Scheduler {
       }
       await new Promise((r) => setTimeout(r, 500));
     }
+    await this.syncAllCredits().catch(() => {});
     return results;
   }
 
@@ -1217,6 +1299,13 @@ export class Scheduler {
       if (this.autoTimer.unref) this.autoTimer.unref();
     }
 
+    if (!this.creditSyncTimer) {
+      this.creditSyncTimer = setInterval(() => {
+        this.syncAllCredits().catch(() => {});
+      }, 30 * 60 * 1000);
+      if (this.creditSyncTimer.unref) this.creditSyncTimer.unref();
+    }
+
     if (!this.keepaliveTimer) {
       this.keepaliveTimer = setInterval(async () => {
         const cfg = this.configStore ? this.configStore.getAll() : {};
@@ -1246,6 +1335,10 @@ export class Scheduler {
     if (this.autoTimer) {
       clearInterval(this.autoTimer);
       this.autoTimer = null;
+    }
+    if (this.creditSyncTimer) {
+      clearInterval(this.creditSyncTimer);
+      this.creditSyncTimer = null;
     }
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);

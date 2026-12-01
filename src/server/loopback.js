@@ -851,6 +851,10 @@ export class LoopbackGateway {
   _handleObservedUsageCost(accUid, modelId, modelMeta, usage, sessionKey) {
     if (!accUid || !usage) return;
 
+    if (usage.hasCredit && usage.credit > 0) {
+      this.scheduler.deductAccountCredits(accUid, usage.credit);
+    }
+
     const quota = usage.quota;
     const isFree = Boolean(modelMeta?.isFree);
     if (!isFree) return;
@@ -941,7 +945,7 @@ export class LoopbackGateway {
                   abortController: ctrl
                 };
               },
-              { sessionKey }
+              { sessionKey, isFree: Boolean(modelMeta?.isFree) }
             );
             attemptSuccess = true;
           } catch (innerErr) {

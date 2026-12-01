@@ -36,6 +36,20 @@ function isValidHexTrace(s) {
   return typeof s === 'string' && /^[0-9a-f]{16}$|^[0-9a-f]{32}$/i.test(s);
 }
 
+function formatCSTDateTime(ms) {
+  const d = new Date(ms + 8 * 3600 * 1000);
+  return `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 19)}`;
+}
+
+function parseCSTDateMs(str) {
+  const s = String(str || '').trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(s)) {
+    return Date.parse(`${s.replace(' ', 'T')}+08:00`);
+  }
+  return Date.parse(s);
+}
+
 export class UpstreamClient {
   constructor(options = {}) {
     this.configStore = options.configStore || null;
@@ -282,10 +296,18 @@ export class UpstreamClient {
 
     const doRequest = async (path) => {
       const url = `${base}${path}`;
+      const nowCst = Date.now();
       const res = await fetch(url, {
         method: 'POST',
         headers: this.buildHeaders(account, false),
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          PageNumber: 1,
+          PageSize: 100,
+          ProductCode: 'p_tcaca',
+          Status: [0, 3],
+          PackageEndTimeRangeBegin: formatCSTDateTime(nowCst),
+          PackageEndTimeRangeEnd: formatCSTDateTime(nowCst + 365 * 101 * 86400 * 1000)
+        }),
         signal: AbortSignal.timeout(10000)
       });
       const data = await res.json().catch(() => ({}));
@@ -330,11 +352,13 @@ export class UpstreamClient {
     let bonusRemain = 0;
     let purchasedRemain = 0;
     let expiringRemain = 0;
+    let earliestExpireAt = 0;
     let packCount = 0;
     let activePackCount = 0;
     const packages = [];
     const nowMs = Date.now();
-    const soonWindowMs = 7 * 86400 * 1000;
+    const cfgSoonHours = Number(this.configStore?.get?.('expiringSoonHours') || 168);
+    const soonWindowMs = (cfgSoonHours > 0 ? cfgSoonHours : 168) * 3600 * 1000;
 
     // 1. 优先解析官方腾讯云底层计量账单结构 (Response.Data.Accounts)
     const accounts = raw.Response?.Data?.Accounts || data.Response?.Data?.Accounts || [];
@@ -354,29 +378,37 @@ export class UpstreamClient {
           pUsed = a.CapacityUsed ?? Math.max(0, pSize - pRemain);
         }
 
-        remain += pRemain;
+        const isEnded = a.Status === 3;
+        if (!isEnded) {
+          remain += pRemain;
+        }
         total += pSize;
         used += pUsed;
 
         const pkgName = String(a.PackageName || '积分包');
         const lowName = pkgName.toLowerCase();
-        if (lowName.includes('subscription') || lowName.includes('订阅') || lowName.includes('free plan') || lowName.includes('base')) {
-          baseRemain += pRemain;
-        } else if (lowName.includes('bonus') || lowName.includes('gift') || lowName.includes('试用') || lowName.includes('赠送') || lowName.includes('活动') || lowName.includes('trial')) {
-          bonusRemain += pRemain;
-        } else {
-          purchasedRemain += pRemain;
-        }
-
-        const expireStr = a.CycleEndTime || a.ExpiredTime || '';
-        if (expireStr && pRemain > 0) {
-          const expMs = Date.parse(expireStr);
-          if (!Number.isNaN(expMs) && expMs > nowMs && expMs - nowMs <= soonWindowMs) {
-            expiringRemain += pRemain;
+        if (!isEnded) {
+          if (lowName.includes('subscription') || lowName.includes('订阅') || lowName.includes('free plan') || lowName.includes('base')) {
+            baseRemain += pRemain;
+          } else if (lowName.includes('bonus') || lowName.includes('gift') || lowName.includes('试用') || lowName.includes('赠送') || lowName.includes('活动') || lowName.includes('trial')) {
+            bonusRemain += pRemain;
+          } else {
+            purchasedRemain += pRemain;
           }
         }
 
-        if (pRemain > 0 || (a.Status !== 3 && pSize > 0)) {
+        const expireStr = a.CycleEndTime || a.ExpiredTime || '';
+        if (!isEnded && expireStr && pRemain > 0) {
+          const expMs = parseCSTDateMs(expireStr);
+          if (!Number.isNaN(expMs) && expMs <= nowMs + soonWindowMs) {
+            expiringRemain += pRemain;
+            if (!earliestExpireAt || expMs < earliestExpireAt) {
+              earliestExpireAt = expMs;
+            }
+          }
+        }
+
+        if ((!isEnded && pRemain > 0) || (!isEnded && pSize > 0)) {
           activePackCount++;
           packages.push({
             name: pkgName,
@@ -392,17 +424,27 @@ export class UpstreamClient {
         packCount++;
         const pr = p.remain || 0;
         const pu = p.used || 0;
+        const expireStr = p.expireTime || p.expiresAt || '';
         remain += pr;
         used += pu;
         total += pr + pu;
         bonusRemain += pr;
         if (pr > 0) activePackCount++;
+        if (expireStr && pr > 0) {
+          const expMs = parseCSTDateMs(expireStr);
+          if (!Number.isNaN(expMs) && expMs <= nowMs + soonWindowMs) {
+            expiringRemain += pr;
+            if (!earliestExpireAt || expMs < earliestExpireAt) {
+              earliestExpireAt = expMs;
+            }
+          }
+        }
         packages.push({
           name: p.packageName || p.name || '积分包',
           remain: pr,
           used: pu,
           size: pr + pu,
-          expireTime: p.expireTime || p.expiresAt || ''
+          expireTime: expireStr
         });
       }
     } else {
@@ -418,6 +460,7 @@ export class UpstreamClient {
       bonusRemain: Math.round(bonusRemain * 100) / 100,
       purchasedRemain: Math.round(purchasedRemain * 100) / 100,
       expiringRemain: Math.round(expiringRemain * 100) / 100,
+      earliestExpireAt,
       packCount,
       activePackCount,
       packages,

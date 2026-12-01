@@ -139,7 +139,7 @@ export function registerWebRoutes(ctx, deps) {
     try {
       const bal = await client.fetchBalance(account);
       balanceCache.set(uid, { data: bal, fetchedAt: Date.now() });
-      scheduler.updateAccountCredits(uid, bal.remain, bal.expiringRemain);
+      scheduler.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt);
       scheduler.reenableIfCredits(uid, bal.remain);
       alertManager?.notifyLowCredit(uid, account.account.nickname, bal.remain);
       return bal;
