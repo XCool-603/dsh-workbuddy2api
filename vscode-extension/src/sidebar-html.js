@@ -5,7 +5,7 @@
 export function renderSidebarHtml(opts = {}) {
   const port = opts.port || 7863;
   const mode = opts.mode || 'embedded';
-  const version = opts.version || '1.3.5';
+  const version = opts.version || '1.3.6';
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">

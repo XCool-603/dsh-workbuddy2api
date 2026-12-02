@@ -636,12 +636,12 @@ export function renderConsoleHtml(opts = {}) {
           <input id="newUserName" placeholder="用户名" style="width:110px" />
           <input id="newUserPass" type="password" placeholder="密码(≥4位)" style="width:105px" />
           <select id="newUserRole"><option value="user">普通用户</option><option value="admin">管理员</option></select>
-          <select id="newUserModelScope" title="模型权限范围"><option value="free_only" selected>仅免费+设定模型</option><option value="all">不限模型</option></select>
-          <input id="newUserAllowedModels" placeholder="额外允许模型(逗号分隔)" style="width:170px" />
+          <select id="newUserModelScope" title="模型权限范围"><option value="custom" selected>自定义模型</option><option value="free_only">仅免费+设定</option><option value="all">不限模型</option></select>
+          <input id="newUserAllowedModels" placeholder="自定义允许模型(逗号分隔)" style="width:175px" />
           <input id="newUserQuota" type="number" placeholder="日限额(0不限)" style="width:105px" />
           <input id="newUserRpm" type="number" placeholder="RPM(0不限)" style="width:95px" />
           <button class="btn btn-green btn-sm" onclick="createTenantUser()">+ 新增租户</button>
-          <button class="btn btn-amber btn-sm" onclick="quickShareFreeKey()">🎁 一键分享免费 Key</button>
+          <button class="btn btn-amber btn-sm" onclick="quickShareFreeKey()">🎁 分享自定义 Key</button>
         </div>
         <div style="overflow-x:auto">
           <table>
@@ -761,6 +761,50 @@ export function renderConsoleHtml(opts = {}) {
       <p style="font-size:12px;color:var(--text-dim)">请在新打开的浏览器窗口完成登录授权，控制台正在自动轮询回调...</p>
       <div style="margin:10px 0"><a id="oauthLink" href="#" target="_blank" style="color:var(--cyan);word-break:break-all;font-size:12px"></a></div>
       <div id="oauthStatusText" class="tag tag-warn">等待用户完成网页授权...</div>
+    </div>
+  </div>
+
+  <div id="userPermModal" class="modal-backdrop hidden">
+    <div class="modal" style="width:620px;max-width:95vw;max-height:88vh;overflow-y:auto">
+      <div class="card-title"><span id="userPermModalTitle">🎁 分享 Key（自定义可选全部模型）</span><button class="btn btn-sm" onclick="closeDshPermModal()">取消</button></div>
+      <div id="dshPermShareFields" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">
+        <div class="form-field"><label>分享对象 / 用户名:</label><input id="dshPermUsername" placeholder="share_alice" /></div>
+        <div class="form-field"><label>初始密码 (≥4位):</label><input id="dshPermPassword" placeholder="自动生成" /></div>
+        <div class="form-field"><label>每日积分上限 (0=不限):</label><input id="dshPermQuota" type="number" value="0" /></div>
+        <div class="form-field"><label>RPM 限额 (0=不限):</label><input id="dshPermRpm" type="number" value="20" /></div>
+      </div>
+      <div class="form-field" style="margin-bottom:10px">
+        <label>模型访问权限:</label>
+        <select id="dshPermScope" onchange="onDshPermScopeChange()" style="width:100%">
+          <option value="custom" selected>自定义模型（仅允许下方所选/填写的模型，所有模型均可选）</option>
+          <option value="free_only">仅 0 积分免费模型 + 下方额外设定模型</option>
+          <option value="all">不限模型 (全部可用)</option>
+        </select>
+      </div>
+      <div id="dshPermModelsSection" style="border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;background:rgba(15,23,42,0.04)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;flex-wrap:wrap">
+          <span style="font-size:12px;font-weight:600">可选模型列表（全部模型均可点选或输入 * 通配符）</span>
+          <span id="dshPermCountLabel" style="font-size:11px;color:var(--text-dim)">已选 0 个</span>
+        </div>
+        <textarea id="dshPermAllowedInput" oninput="renderDshPermChips()" rows="2" placeholder="点击下方模型按钮勾选，或手动输入逗号分隔，例如: auto-free, global:deepseek-v4.1-flash-sg, cn:glm-5.3" style="width:100%;margin-bottom:8px;font-family:monospace;font-size:12px"></textarea>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">
+          <input id="dshPermSearch" oninput="renderDshPermChips()" placeholder="🔍 搜索过滤模型..." style="flex:1;min-width:140px;font-size:11px" />
+          <button type="button" class="btn btn-sm" onclick="selectDshPermChips('all')">全选当前</button>
+          <button type="button" class="btn btn-sm btn-green" onclick="selectDshPermChips('free')">仅选免费(x0.00)</button>
+          <button type="button" class="btn btn-sm" onclick="selectDshPermChips('global')">全选国际版</button>
+          <button type="button" class="btn btn-sm btn-amber" onclick="selectDshPermChips('cn')">全选国内版</button>
+          <button type="button" class="btn btn-sm" onclick="selectDshPermChips('clear')">清空</button>
+        </div>
+        <div id="dshPermChips" style="display:flex;flex-wrap:wrap;gap:5px;max-height:210px;overflow-y:auto"></div>
+      </div>
+      <div id="dshPermResultBox" class="hidden" style="margin-bottom:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:rgba(16,185,129,0.08)">
+        <pre id="dshPermShareSummary" style="margin:0 0 8px 0;font-size:12px;white-space:pre-wrap"></pre>
+        <button type="button" class="btn btn-sm btn-green" onclick="copyDshShareBundle()">📋 一键复制完整分享信息</button>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button type="button" class="btn btn-sm" onclick="closeDshPermModal()">关闭</button>
+        <button type="button" id="dshPermSubmitBtn" class="btn btn-sm btn-green" onclick="submitDshPermModal()">保存</button>
+      </div>
     </div>
   </div>
 
@@ -1843,9 +1887,11 @@ export function renderConsoleHtml(opts = {}) {
         const allowed = Array.isArray(u.allowedModels) ? u.allowedModels : [];
         const permTag = isAdm
           ? '<span class="tag tag-gl">全部模型</span>'
-          : (u.modelScope === 'free_only'
-            ? '<span class="tag tag-cn" title="' + escapeHtml(allowed.join(', ')) + '">仅免费' + (allowed.length ? ' +' + allowed.length + '指定' : '') + '</span>'
-            : '<span class="tag tag-warn">不限模型</span>');
+          : (u.modelScope === 'custom'
+            ? '<span class="tag tag-warn" title="' + escapeHtml(allowed.join(', ')) + '">自定义 (' + allowed.length + '个)</span>'
+            : (u.modelScope === 'free_only'
+              ? '<span class="tag tag-cn" title="' + escapeHtml(allowed.join(', ')) + '">仅免费' + (allowed.length ? ' +' + allowed.length + '指定' : '') + '</span>'
+              : '<span class="tag tag-gl">不限模型</span>'));
         return '<tr><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + u.role + '</td><td>' + permTag + '</td><td style="font-family:monospace;font-size:11px">' + escapeHtml(u.apiKey) + '</td><td>' + (u.usedCreditToday||0) + ' / ' + (u.dailyCreditLimit || '不限') + '</td><td>' + (u.rpm || '不限') + '</td><td><span class="tag ' + (u.disabled ? 'tag-err' : 'tag-cn') + '">' + (u.disabled ? '禁用' : '正常') + '</span></td>' +
         '<td style="display:flex;gap:4px;flex-wrap:wrap">' +
           '<button class="btn btn-sm" onclick="adminResetKey(\\'' + u.username + '\\')">重置Key</button>' +
@@ -1857,39 +1903,165 @@ export function renderConsoleHtml(opts = {}) {
     }
     async function createTenantUser() {
       const role = document.getElementById('newUserRole').value;
-      const modelScope = role === 'admin' ? 'all' : (document.getElementById('newUserModelScope')?.value || 'free_only');
+      const modelScope = role === 'admin' ? 'all' : (document.getElementById('newUserModelScope')?.value || 'custom');
       const allowedRaw = document.getElementById('newUserAllowedModels')?.value || '';
       const allowedModels = role === 'admin' ? [] : allowedRaw.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
+      if (modelScope === 'custom' && role !== 'admin' && allowedModels.length === 0) {
+        toast('自定义模式下请填写允许的模型（或用「分享自定义 Key」点选）');
+        return;
+      }
       const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: document.getElementById('newUserName').value.trim(), password: document.getElementById('newUserPass').value, role, modelScope, allowedModels, dailyCreditLimit: Number(document.getElementById('newUserQuota').value || 0), rpm: Number(document.getElementById('newUserRpm').value || 0) }) });
       toast(res.ok ? '租户创建成功 (Key: ' + (res.user?.apiKey || '') + ')' : (res.error || '失败')); loadAdminUsers();
     }
+    let dshPermModalMode = 'share';
+    let dshShareBundleText = '';
+    function parseDshPermList(raw) {
+      return String(raw || '').split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
+    }
+    function getAllDshSelectableModels() {
+      const seen = new Set();
+      const out = [];
+      const add = (id, rate, isFree) => {
+        const clean = String(id || '').trim();
+        if (!clean || seen.has(clean.toLowerCase())) return;
+        seen.add(clean.toLowerCase());
+        out.push({ id: clean, rate: String(rate || ''), isFree: Boolean(isFree) || clean === 'auto-free' || clean === 'free' || /^x?0(\\.0+)?$/i.test(String(rate || '').trim()) });
+      };
+      for (const m of (state.models || [])) {
+        add(m.id, m.credits || m.rate || '', m.isFree);
+      }
+      if (out.length === 0) {
+        add('auto-free', 'x0.00', true);
+        add('global:hy4free', 'x0.00', true);
+        add('cn:hy4free', 'x0.00', true);
+        add('global:deepseek-v4.1-flash-sg', 'x0.00', true);
+        add('cn:deepseek-v4.1-flash', 'x0.11', false);
+        add('cn:glm-5.3', 'x0.69', false);
+        add('global:gpt-6.1-sol', 'x1.33', false);
+      }
+      return out;
+    }
+    function closeDshPermModal() {
+      document.getElementById('userPermModal')?.classList.add('hidden');
+    }
+    function onDshPermScopeChange() {
+      const sc = document.getElementById('dshPermScope')?.value || 'custom';
+      const sec = document.getElementById('dshPermModelsSection');
+      if (sec) sec.classList.toggle('hidden', sc === 'all');
+    }
+    function renderDshPermChips() {
+      const box = document.getElementById('dshPermChips');
+      if (!box) return;
+      const selList = parseDshPermList(document.getElementById('dshPermAllowedInput')?.value);
+      const selSet = new Set(selList.map(x => x.toLowerCase()));
+      const q = String(document.getElementById('dshPermSearch')?.value || '').trim().toLowerCase();
+      const all = getAllDshSelectableModels();
+      const list = q ? all.filter(m => m.id.toLowerCase().includes(q)) : all;
+      const lbl = document.getElementById('dshPermCountLabel');
+      if (lbl) lbl.textContent = '已选 ' + selList.length + ' / 共 ' + all.length + ' 个模型';
+      box.innerHTML = list.map(m => {
+        const active = selSet.has(m.id.toLowerCase());
+        const style = active
+          ? 'background:#f59e0b33;border-color:#f59e0b;color:#b45309;font-weight:600'
+          : (m.isFree ? 'background:#10b98118;border-color:#10b98166' : '');
+        const tag = m.rate ? ' [' + escapeHtml(m.rate) + ']' : '';
+        return '<button type="button" class="btn btn-sm" style="' + style + '" onclick="toggleDshPermChip(\\'' + escapeHtml(m.id) + '\\')">' + (active ? '✓ ' : '+ ') + escapeHtml(m.id) + tag + '</button>';
+      }).join('');
+    }
+    function toggleDshPermChip(id) {
+      const inp = document.getElementById('dshPermAllowedInput');
+      if (!inp) return;
+      const arr = parseDshPermList(inp.value);
+      const idx = arr.findIndex(x => x.toLowerCase() === id.toLowerCase());
+      if (idx >= 0) arr.splice(idx, 1);
+      else arr.push(id);
+      inp.value = arr.join(', ');
+      renderDshPermChips();
+    }
+    function selectDshPermChips(mode) {
+      const inp = document.getElementById('dshPermAllowedInput');
+      if (!inp) return;
+      if (mode === 'clear') { inp.value = ''; renderDshPermChips(); return; }
+      const q = String(document.getElementById('dshPermSearch')?.value || '').trim().toLowerCase();
+      const all = getAllDshSelectableModels();
+      let targets = all;
+      if (mode === 'all') targets = q ? all.filter(m => m.id.toLowerCase().includes(q)) : all;
+      else if (mode === 'free') targets = all.filter(m => m.isFree);
+      else if (mode === 'global') targets = all.filter(m => m.id.toLowerCase().startsWith('global:'));
+      else if (mode === 'cn') targets = all.filter(m => m.id.toLowerCase().startsWith('cn:'));
+      const cur = parseDshPermList(inp.value);
+      const seen = new Set(cur.map(x => x.toLowerCase()));
+      for (const m of targets) {
+        if (!seen.has(m.id.toLowerCase())) { seen.add(m.id.toLowerCase()); cur.push(m.id); }
+      }
+      inp.value = cur.join(', ');
+      renderDshPermChips();
+    }
+    function copyDshShareBundle() {
+      if (!dshShareBundleText) return;
+      try { navigator.clipboard.writeText(dshShareBundleText); toast('已复制分享信息'); } catch (_) { askPrompt('请复制分享信息:', dshShareBundleText); }
+    }
     async function quickShareFreeKey() {
-      const uname = await askPrompt('输入分享对象/用户名 (如 share_alice):', 'share_' + Math.random().toString(36).slice(2, 7));
-      if (!uname) return;
-      const allowedRaw = await askPrompt('除了免费模型 (x0.00 / auto-free / hy4free / hy3) 外，还允许哪些模型？(逗号分隔，留空表示仅免费):', document.getElementById('newUserAllowedModels')?.value || '');
-      if (allowedRaw === null) return;
-      const allowedModels = allowedRaw.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
-      const pass = 'wb_' + Math.random().toString(36).slice(2, 10);
-      const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: uname.trim(), password: pass, role: 'user', modelScope: 'free_only', allowedModels, apiOnly: true, dailyCreditLimit: 0, rpm: 20 }) });
-      if (!res.ok) { toast(res.error || '创建共享 Key 失败'); return; }
-      const info = 'Base URL: ' + location.origin + '/v1\\nAPI Key: ' + res.user.apiKey + '\\n权限: 仅免费模型' + (allowedModels.length ? ' + ' + allowedModels.join(', ') : '');
-      try { await navigator.clipboard.writeText(info); toast('共享免费 Key 已生成并复制到剪贴板'); } catch (_) { await askPrompt('已生成共享免费 Key（请复制）:', res.user.apiKey); }
-      loadAdminUsers();
+      if (!state.models || state.models.length === 0) await loadModels();
+      dshPermModalMode = 'share';
+      dshShareBundleText = '';
+      document.getElementById('userPermModalTitle').textContent = '🎁 分享 Key（自定义可选全部模型）';
+      document.getElementById('dshPermShareFields').classList.remove('hidden');
+      document.getElementById('dshPermUsername').value = 'share_' + Math.random().toString(36).slice(2, 7);
+      document.getElementById('dshPermPassword').value = 'wb_' + Math.random().toString(36).slice(2, 10);
+      document.getElementById('dshPermQuota').value = '0';
+      document.getElementById('dshPermRpm').value = '20';
+      document.getElementById('dshPermScope').value = 'custom';
+      document.getElementById('dshPermAllowedInput').value = document.getElementById('newUserAllowedModels')?.value || '';
+      document.getElementById('dshPermSearch').value = '';
+      document.getElementById('dshPermResultBox').classList.add('hidden');
+      document.getElementById('dshPermSubmitBtn').textContent = '生成共享 Key';
+      onDshPermScopeChange();
+      renderDshPermChips();
+      document.getElementById('userPermModal').classList.remove('hidden');
     }
     async function adminEditPermissions(username) {
+      if (!state.models || state.models.length === 0) await loadModels();
       const cur = cachedAdminUsers.find(u => u.username === username) || {};
-      const onlyFree = await askConfirm('限制 "' + username + '" 为「仅免费模型 + 指定模型」模式？点取消将设为「不限模型」。');
-      const modelScope = onlyFree ? 'free_only' : 'all';
-      let allowedModels = [];
-      if (onlyFree) {
-        const curText = Array.isArray(cur.allowedModels) ? cur.allowedModels.join(', ') : '';
-        const input = await askPrompt('请输入额外允许的指定模型 (逗号分隔，留空表示仅免费模型):', curText);
-        if (input === null) return;
-        allowedModels = input.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
+      dshPermModalMode = 'edit';
+      dshShareBundleText = '';
+      document.getElementById('userPermModalTitle').textContent = '🛡️ 编辑模型权限: ' + username;
+      document.getElementById('dshPermShareFields').classList.add('hidden');
+      document.getElementById('dshPermUsername').value = username;
+      document.getElementById('dshPermScope').value = (cur.modelScope === 'custom' || cur.modelScope === 'free_only') ? cur.modelScope : 'all';
+      document.getElementById('dshPermAllowedInput').value = Array.isArray(cur.allowedModels) ? cur.allowedModels.join(', ') : '';
+      document.getElementById('dshPermSearch').value = '';
+      document.getElementById('dshPermResultBox').classList.add('hidden');
+      document.getElementById('dshPermSubmitBtn').textContent = '保存权限';
+      onDshPermScopeChange();
+      renderDshPermChips();
+      document.getElementById('userPermModal').classList.remove('hidden');
+    }
+    async function submitDshPermModal() {
+      const username = (document.getElementById('dshPermUsername')?.value || '').trim();
+      const modelScope = document.getElementById('dshPermScope')?.value || 'custom';
+      const allowedModels = parseDshPermList(document.getElementById('dshPermAllowedInput')?.value);
+      if (!username) { toast('请输入用户名'); return; }
+      if (modelScope === 'custom' && allowedModels.length === 0) {
+        toast('自定义模式下请至少选择 1 个模型（可点「仅选免费」或「全选当前」）');
+        return;
       }
-      const res = await api('/admin/users/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, modelScope, allowedModels }) });
-      toast(res.ok ? '模型权限已更新' : (res.error || '更新失败'));
-      loadAdminUsers();
+      if (dshPermModalMode === 'share') {
+        const password = (document.getElementById('dshPermPassword')?.value || '').trim() || ('wb_' + Math.random().toString(36).slice(2, 10));
+        const dailyCreditLimit = Number(document.getElementById('dshPermQuota')?.value || 0);
+        const rpm = Number(document.getElementById('dshPermRpm')?.value || 0);
+        const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password, role: 'user', modelScope, allowedModels, apiOnly: true, dailyCreditLimit, rpm }) });
+        if (!res.ok) { toast(res.error || '创建共享 Key 失败'); return; }
+        const desc = modelScope === 'custom' ? ('自定义 (' + allowedModels.join(', ') + ')') : (modelScope === 'free_only' ? ('仅免费模型' + (allowedModels.length ? ' + ' + allowedModels.join(', ') : '')) : '不限模型');
+        dshShareBundleText = 'Base URL: ' + location.origin + '/v1\\nAPI Key: ' + res.user.apiKey + '\\n允许模型: ' + desc;
+        document.getElementById('dshPermShareSummary').textContent = dshShareBundleText;
+        document.getElementById('dshPermResultBox').classList.remove('hidden');
+        loadAdminUsers();
+      } else {
+        const res = await api('/admin/users/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, modelScope, allowedModels }) });
+        toast(res.ok ? '模型权限已更新' : (res.error || '更新失败'));
+        if (res.ok) { closeDshPermModal(); loadAdminUsers(); }
+      }
     }
     async function adminToggleUser(username, disabled) { await api('/admin/users/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, disabled }) }); loadAdminUsers(); }
     async function adminResetKey(username) { await api('/admin/users/reset_key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username }) }); toast('Key 已重置'); loadAdminUsers(); }

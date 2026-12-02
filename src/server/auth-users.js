@@ -51,6 +51,9 @@ export function normalizeModelScope(scope) {
   if (s === 'free_only' || s === 'free' || s === 'free_and_custom' || s === 'restricted') {
     return 'free_only';
   }
+  if (s === 'custom' || s === 'whitelist' || s === 'allowlist' || s === 'selected') {
+    return 'custom';
+  }
   return 'all';
 }
 
@@ -364,7 +367,7 @@ export class UserManager {
     const finalRole = role === 'admin' ? 'admin' : 'user';
     const normScope = normalizeModelScope(modelScope || model_scope);
     const finalApiOnly = Boolean(apiOnly ?? api_only);
-    if (finalRole === 'admin' && normScope === 'free_only') {
+    if (finalRole === 'admin' && normScope !== 'all') {
       throw new Error('管理员账号默认拥有全部模型权限，不能限制模型范围');
     }
     if (finalRole === 'admin' && finalApiOnly) {
@@ -421,7 +424,7 @@ export class UserManager {
     const u = this.users.get(String(username || '').toLowerCase());
     if (!u) throw new Error('用户不存在');
     const normScope = normalizeModelScope(modelScope !== undefined ? modelScope : model_scope);
-    if (u.role === 'admin' && normScope === 'free_only') {
+    if (u.role === 'admin' && normScope !== 'all') {
       throw new Error('管理员账号默认拥有全部模型权限，不能限制模型范围');
     }
     const rawApiOnly = apiOnly !== undefined ? apiOnly : api_only;

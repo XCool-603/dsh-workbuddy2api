@@ -645,7 +645,14 @@ export class LoopbackGateway {
   }
 
   _isUserRestricted(user) {
-    return Boolean(user && user.role !== 'admin' && normalizeModelScope(user.modelScope) === 'free_only');
+    if (!user || user.role === 'admin') return false;
+    const scope = normalizeModelScope(user.modelScope);
+    return scope === 'free_only' || scope === 'custom';
+  }
+
+  _isFreeImplicitlyAllowed(user) {
+    if (!user || user.role === 'admin') return true;
+    return normalizeModelScope(user.modelScope) === 'free_only';
   }
 
   _isConcreteCandidateFree(candidate, catalogMap = null) {
@@ -663,11 +670,14 @@ export class LoopbackGateway {
     if (!this._isUserRestricted(user)) return true;
     const clean = String(candidate || '').trim();
     if (!clean) return false;
-    if (isVideoModelId(clean) || stripModelRealmPrefix(clean).toLowerCase() === 'dsh' || stripModelRealmPrefix(clean).toLowerCase() === 'deepseek-harness') {
-      return matchesAllowedModelList(user.allowedModels, clean);
-    }
     if (matchesAllowedModelList(user.allowedModels, clean)) {
       return true;
+    }
+    if (!this._isFreeImplicitlyAllowed(user)) {
+      return false;
+    }
+    if (isVideoModelId(clean) || stripModelRealmPrefix(clean).toLowerCase() === 'dsh' || stripModelRealmPrefix(clean).toLowerCase() === 'deepseek-harness') {
+      return false;
     }
     return this._isConcreteCandidateFree(clean, catalogMap);
   }
@@ -678,12 +688,16 @@ export class LoopbackGateway {
     if (!clean) return false;
 
     if (matchesAllowedModelList(user.allowedModels, clean)) {
+      if (isFreeRouteAlias(clean)) {
+        return this.filterAllowedCandidates(user, clean, this.getFreeModelCandidates(), catalogMap).length > 0;
+      }
       return true;
     }
     if (isFreeRouteAlias(clean)) {
+      if (!this._isFreeImplicitlyAllowed(user)) return false;
       return this.filterAllowedCandidates(user, clean, this.getFreeModelCandidates(), catalogMap).length > 0;
     }
-    if (!this.isPaidModelOverride(clean) && isBuiltinZeroCreditModel(clean)) {
+    if (this._isFreeImplicitlyAllowed(user) && !this.isPaidModelOverride(clean) && isBuiltinZeroCreditModel(clean)) {
       return true;
     }
     const bare = stripModelRealmPrefix(clean).toLowerCase();
@@ -704,7 +718,7 @@ export class LoopbackGateway {
     if (Array.isArray(modelRoutes[target]) && modelRoutes[target].length > 0) {
       return this.filterAllowedCandidates(user, clean, modelRoutes[target], catalogMap).length > 0;
     }
-    return this._isConcreteCandidateFree(target, catalogMap);
+    return this._isFreeImplicitlyAllowed(user) && this._isConcreteCandidateFree(target, catalogMap);
   }
 
   filterAllowedCandidates(user, origReqModel, candidates = [], catalogMap = null) {
@@ -716,8 +730,10 @@ export class LoopbackGateway {
       const clean = String(c || '').trim();
       if (!clean || seen.has(clean)) continue;
       let allowed = this._isConcreteCandidateAllowed(user, clean, catalogMap);
-      if (!allowed && explicitOrigin && !isFreeRouteAlias(origReqModel)) {
-        allowed = true;
+      if (!allowed && explicitOrigin) {
+        if (!isFreeRouteAlias(origReqModel) || this._isConcreteCandidateFree(clean, catalogMap)) {
+          allowed = true;
+        }
       }
       if (allowed) {
         seen.add(clean);
@@ -737,7 +753,7 @@ export class LoopbackGateway {
     if (entry?.owned_by === 'workbuddy2api-alias' || entry?.owned_by === 'workbuddy2api-route') {
       return matchesAllowedModelList(user.allowedModels, id);
     }
-    if (entry?.is_free) return true;
+    if (this._isFreeImplicitlyAllowed(user) && entry?.is_free) return true;
     return this.isUserModelAllowed(user, id, catalogMap);
   }
 
@@ -1145,7 +1161,12 @@ export class LoopbackGateway {
     const catalogMap = this.getModelCatalogMap();
     let rawModel = String(requestedModel || body.model || '').trim();
     if (!rawModel || (this._isUserRestricted(reqUser) && (rawModel.toLowerCase() === 'auto' || rawModel.toLowerCase() === 'default-model'))) {
-      rawModel = 'auto-free';
+      if (this.isUserModelAllowed(reqUser, 'auto-free', catalogMap)) {
+        rawModel = 'auto-free';
+      } else if (normalizeModelScope(reqUser?.modelScope) === 'custom' && !rawModel) {
+        const firstExact = (reqUser?.allowedModels || []).find((m) => m && !String(m).includes('*'));
+        if (firstExact) rawModel = firstExact;
+      }
     }
     if (!this.isUserModelAllowed(reqUser, rawModel, catalogMap)) {
       const denyMsg = `Model "${requestedModel || body.model || rawModel}" is not allowed for this API key (only free models and admin-approved models are permitted)`;

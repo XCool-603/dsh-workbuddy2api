@@ -941,7 +941,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.5.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.6.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1208,6 +1208,25 @@ try {
   });
   assert.strictEqual(resetSelfRes7.status, 403, '普通/分享用户无权调用 user/apikey/reset 重置自己的 Key');
   assert.strictEqual(um7.verifyApiRequest(webViewer7.apiKey, '').user?.username, 'web_viewer_7', '被拒绝后原 Key 必须保持有效');
+
+  // 自定义模型白名单模式（custom）：仅允许明确选定的模型（含自由选择的免费或收费模型），未选定模型（即便是免费模型）均拦截
+  um7.setUserPermissions('share_guest', { modelScope: 'custom', allowedModels: ['cn:glm-5.3', 'global:deepseek-v4.1-flash-sg'] });
+  for (const okCustom of ['cn:glm-5.3', 'global:deepseek-v4.1-flash-sg']) {
+    const resC = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+      body: JSON.stringify({ model: okCustom, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    assert.strictEqual(resC.status, 200, `custom 模式应放行已选模型 ${okCustom}`);
+  }
+  for (const denyCustom of ['cn:hy4free', 'auto-free', 'global:gpt-6.1-sol']) {
+    const resD = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+      body: JSON.stringify({ model: denyCustom, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    assert.strictEqual(resD.status, 403, `custom 模式不得放行未选模型 ${denyCustom}`);
+  }
 } finally {
   gw7.stop();
   sched7.stopAutoRoutines();
