@@ -45,6 +45,53 @@ import {
   requestHasImagePart
 } from '../upstream/hint.js';
 import { checkIPWhitelist } from './ip-whitelist.js';
+import { matchesAllowedModelList, normalizeModelScope, stripModelRealmPrefix } from './auth-users.js';
+
+const BUILTIN_ZERO_CREDIT_MODELS = new Set([
+  'hy4free',
+  'hy4-free',
+  'hunyuan-free',
+  'hunyuan4-free',
+  'hy4',
+  'hy4free-preview',
+  'hy3',
+  'hy3free',
+  'hy3-free',
+  'hunyuan3-free',
+  'hy3-preview',
+  'hy4flash-exp1',
+  'hy4flash-exp2',
+  'hy4flash-exp3',
+  'hy4flash-exp4'
+]);
+
+const FREE_ROUTE_ALIASES = new Set(['auto-free', 'free', 'free-auto', 'auto_free']);
+
+function isBuiltinZeroCreditModel(modelId) {
+  const bare = stripModelRealmPrefix(modelId).toLowerCase();
+  return BUILTIN_ZERO_CREDIT_MODELS.has(bare);
+}
+
+function isFreeRouteAlias(modelId) {
+  return FREE_ROUTE_ALIASES.has(String(modelId || '').trim().toLowerCase());
+}
+
+function isVideoModelId(modelId) {
+  const bare = stripModelRealmPrefix(modelId).toLowerCase();
+  return (
+    bare.startsWith('kling') ||
+    bare.startsWith('keling') ||
+    bare.includes('kling') ||
+    bare.includes('keling') ||
+    bare.includes('可灵') ||
+    bare.includes('minimax-video') ||
+    bare.includes('hailuo') ||
+    bare.includes('海螺') ||
+    bare.endsWith('-video') ||
+    bare.includes('video-v') ||
+    bare.includes('video-h')
+  );
+}
 
 function readJsonBody(req, res, maxBytes = 25 * 1024 * 1024) {
   return new Promise((resolve) => {
@@ -521,6 +568,99 @@ export class LoopbackGateway {
     return list;
   }
 
+  _isUserRestricted(user) {
+    return Boolean(user && user.role !== 'admin' && normalizeModelScope(user.modelScope) === 'free_only');
+  }
+
+  _isConcreteCandidateFree(candidate, catalogMap = null) {
+    const clean = String(candidate || '').trim();
+    if (!clean) return false;
+    if (isBuiltinZeroCreditModel(clean)) return true;
+    const map = catalogMap || this.getModelCatalogMap();
+    const bare = stripModelRealmPrefix(clean);
+    const meta = map.get(clean) || map.get(bare);
+    return Boolean(meta && meta.isFree);
+  }
+
+  _isConcreteCandidateAllowed(user, candidate, catalogMap = null) {
+    if (!this._isUserRestricted(user)) return true;
+    const clean = String(candidate || '').trim();
+    if (!clean) return false;
+    if (isVideoModelId(clean) || stripModelRealmPrefix(clean).toLowerCase() === 'dsh' || stripModelRealmPrefix(clean).toLowerCase() === 'deepseek-harness') {
+      return matchesAllowedModelList(user.allowedModels, clean);
+    }
+    if (matchesAllowedModelList(user.allowedModels, clean)) {
+      return true;
+    }
+    return this._isConcreteCandidateFree(clean, catalogMap);
+  }
+
+  isUserModelAllowed(user, requestedModel, catalogMap = null) {
+    if (!this._isUserRestricted(user)) return true;
+    const clean = String(requestedModel || '').trim();
+    if (!clean) return false;
+
+    if (matchesAllowedModelList(user.allowedModels, clean)) {
+      return true;
+    }
+    if (isFreeRouteAlias(clean)) {
+      return this.filterAllowedCandidates(user, clean, this.getFreeModelCandidates(), catalogMap).length > 0;
+    }
+    if (isBuiltinZeroCreditModel(clean)) {
+      return true;
+    }
+    const bare = stripModelRealmPrefix(clean).toLowerCase();
+    if (isVideoModelId(clean) || bare === 'dsh' || bare === 'deepseek-harness') {
+      return false;
+    }
+
+    const { aliases, modelRoutes } = this._getRuntimeConfig();
+    let target = clean;
+    const seen = new Set();
+    while (aliases[target] && !seen.has(target)) {
+      seen.add(target);
+      target = aliases[target];
+    }
+    if (matchesAllowedModelList(user.allowedModels, target)) {
+      return true;
+    }
+    if (Array.isArray(modelRoutes[target]) && modelRoutes[target].length > 0) {
+      return this.filterAllowedCandidates(user, clean, modelRoutes[target], catalogMap).length > 0;
+    }
+    return this._isConcreteCandidateFree(target, catalogMap);
+  }
+
+  filterAllowedCandidates(user, origReqModel, candidates = [], catalogMap = null) {
+    if (!this._isUserRestricted(user)) return candidates;
+    const explicitOrigin = matchesAllowedModelList(user.allowedModels, origReqModel);
+    const out = [];
+    const seen = new Set();
+    for (const c of candidates) {
+      const clean = String(c || '').trim();
+      if (!clean || seen.has(clean)) continue;
+      let allowed = this._isConcreteCandidateAllowed(user, clean, catalogMap);
+      if (!allowed && explicitOrigin && !isFreeRouteAlias(origReqModel)) {
+        allowed = true;
+      }
+      if (allowed) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  isModelEntryAllowedForUser(user, entry, catalogMap = null) {
+    if (!this._isUserRestricted(user)) return true;
+    const id = String(entry?.id || '').trim();
+    if (!id) return false;
+    if (isVideoModelId(id) || stripModelRealmPrefix(id).toLowerCase() === 'dsh') {
+      return matchesAllowedModelList(user.allowedModels, id);
+    }
+    if (entry?.is_free) return true;
+    return this.isUserModelAllowed(user, id, catalogMap);
+  }
+
   getPublicStatusSnapshot() {
     const allAcc = this.scheduler.store.getAll();
     const overall = this.scheduler.getCountsDetailed();
@@ -746,9 +886,15 @@ export class LoopbackGateway {
             url.searchParams.get('bare') === 'true' ||
             req.headers['x-include-bare-models'] === 'true' ||
             /new-api|one-api|openai|langchain/.test(ua);
+          const catalogMap = this.getModelCatalogMap();
+          const allModels = this.getModelsList(includeAll, includeBare);
+          const reqUser = req._wbUser || null;
+          const visibleModels = this._isUserRestricted(reqUser)
+            ? allModels.filter((entry) => this.isModelEntryAllowedForUser(reqUser, entry, catalogMap))
+            : allModels;
           sendJson(res, 200, {
             object: 'list',
-            data: this.getModelsList(includeAll, includeBare)
+            data: visibleModels
           });
           return;
         }
@@ -885,8 +1031,31 @@ export class LoopbackGateway {
    * 统一多协议对话执行流水线（支持 OpenAI Chat / Anthropic Messages / OpenAI Responses）
    */
   async executeChatPipeline(req, res, body, protocol = 'chat', requestedModel = '') {
-    const rawModel = requestedModel || body.model || 'auto-free';
-    const candidates = this.resolveModelCandidates(rawModel);
+    const reqUser = req._wbUser || null;
+    const catalogMap = this.getModelCatalogMap();
+    let rawModel = String(requestedModel || body.model || '').trim();
+    if (!rawModel || (this._isUserRestricted(reqUser) && (rawModel.toLowerCase() === 'auto' || rawModel.toLowerCase() === 'default-model'))) {
+      rawModel = 'auto-free';
+    }
+    if (!this.isUserModelAllowed(reqUser, rawModel, catalogMap)) {
+      const denyMsg = `Model "${requestedModel || body.model || rawModel}" is not allowed for this API key (only free models and admin-approved models are permitted)`;
+      const statusErr = protocol === 'anthropic'
+        ? { type: 'error', error: { type: 'permission_error', message: denyMsg } }
+        : { error: { message: denyMsg, type: 'model_not_allowed', code: 'model_not_allowed' } };
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(statusErr));
+      return;
+    }
+    const candidates = this.filterAllowedCandidates(reqUser, rawModel, this.resolveModelCandidates(rawModel), catalogMap);
+    if (candidates.length === 0) {
+      const denyMsg = `Model "${requestedModel || body.model || rawModel}" has no permitted candidate models for this API key`;
+      const statusErr = protocol === 'anthropic'
+        ? { type: 'error', error: { type: 'permission_error', message: denyMsg } }
+        : { error: { message: denyMsg, type: 'model_not_allowed', code: 'model_not_allowed' } };
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(statusErr));
+      return;
+    }
     const baseBody = { ...body };
     const reqHasImage = requestHasImagePart(baseBody);
     const isStream = Boolean(baseBody.stream);
@@ -909,8 +1078,6 @@ export class LoopbackGateway {
       traceId: req.headers['x-trace-id']
     };
     const reqStartedAt = Date.now();
-    const catalogMap = this.getModelCatalogMap();
-    const reqUser = req._wbUser || null;
 
     let actualModel = candidates[0] || 'global:hy4free';
     let modelMeta = catalogMap.get(actualModel) || catalogMap.get(actualModel.replace(/^(cn:|global:)/i, ''));
@@ -1358,6 +1525,24 @@ export class LoopbackGateway {
       resolved.includes('minimax') || resolved.includes('hailuo') || resolved.includes('海螺')
         ? 'minimax-video-h3'
         : 'kling-video-v3';
+
+    const reqUser = req._wbUser || null;
+    if (this._isUserRestricted(reqUser)) {
+      const allowed =
+        matchesAllowedModelList(reqUser.allowedModels, rawModel) ||
+        matchesAllowedModelList(reqUser.allowedModels, normalizedModel) ||
+        matchesAllowedModelList(reqUser.allowedModels, `cn:${normalizedModel}`);
+      if (!allowed) {
+        sendJson(res, 403, {
+          error: {
+            message: `Model "${rawModel}" is not allowed for this API key (only free models and admin-approved models are permitted)`,
+            type: 'model_not_allowed',
+            code: 'model_not_allowed'
+          }
+        });
+        return;
+      }
+    }
 
     const execution = await this.scheduler.executeWithFailover(resolved, async (account) => {
       const base = this.client.getChatBase(account);

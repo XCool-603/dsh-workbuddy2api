@@ -632,17 +632,20 @@ export function renderConsoleHtml(opts = {}) {
             <button class="btn btn-sm" onclick="loadAdminUsers()">↻ 刷新用户列表</button>
           </div>
         </div>
-        <div class="toolbar" style="margin-bottom:10px">
-          <input id="newUserName" placeholder="用户名" style="width:120px" />
-          <input id="newUserPass" type="password" placeholder="密码(≥4位)" style="width:120px" />
+        <div class="toolbar" style="margin-bottom:10px;flex-wrap:wrap;gap:6px">
+          <input id="newUserName" placeholder="用户名" style="width:110px" />
+          <input id="newUserPass" type="password" placeholder="密码(≥4位)" style="width:105px" />
           <select id="newUserRole"><option value="user">普通用户</option><option value="admin">管理员</option></select>
-          <input id="newUserQuota" type="number" placeholder="日限额(0不限)" style="width:115px" />
-          <input id="newUserRpm" type="number" placeholder="RPM(0不限)" style="width:105px" />
+          <select id="newUserModelScope" title="模型权限范围"><option value="free_only" selected>仅免费+设定模型</option><option value="all">不限模型</option></select>
+          <input id="newUserAllowedModels" placeholder="额外允许模型(逗号分隔)" style="width:170px" />
+          <input id="newUserQuota" type="number" placeholder="日限额(0不限)" style="width:105px" />
+          <input id="newUserRpm" type="number" placeholder="RPM(0不限)" style="width:95px" />
           <button class="btn btn-green btn-sm" onclick="createTenantUser()">+ 新增租户</button>
+          <button class="btn btn-amber btn-sm" onclick="quickShareFreeKey()">🎁 一键分享免费 Key</button>
         </div>
         <div style="overflow-x:auto">
           <table>
-            <thead><tr><th>用户名</th><th>角色</th><th>专属 API Key</th><th>今日已耗 / 日上限</th><th>RPM</th><th>状态</th><th>操作</th></tr></thead>
+            <thead><tr><th>用户名</th><th>角色</th><th>模型权限</th><th>专属 API Key</th><th>今日已耗 / 日上限</th><th>RPM</th><th>状态</th><th>操作</th></tr></thead>
             <tbody id="adminUsersTbody"></tbody>
           </table>
         </div>
@@ -1830,21 +1833,63 @@ export function renderConsoleHtml(opts = {}) {
       else document.getElementById('updateInfoSpan').innerHTML = '当前 v' + escapeHtml(res.currentVersion) + ' · 最新 <strong>' + escapeHtml(res.latestVersion) + '</strong> ' + (res.hasUpdate ? '<span class="tag tag-warn">有新版本</span>' : '<span class="tag tag-cn">已是最新</span>');
     }
 
+    let cachedAdminUsers = [];
     async function loadAdminUsers() {
       const res = await api('/admin/users'); if (!res.ok) return;
+      cachedAdminUsers = res.users || [];
       document.getElementById('allowRegChk').checked = Boolean(res.allowRegister);
-      document.getElementById('adminUsersTbody').innerHTML = (res.users || []).map(u =>
-        '<tr><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + u.role + '</td><td style="font-family:monospace;font-size:11px">' + escapeHtml(u.apiKey) + '</td><td>' + (u.usedCreditToday||0) + ' / ' + (u.dailyCreditLimit || '不限') + '</td><td>' + (u.rpm || '不限') + '</td><td><span class="tag ' + (u.disabled ? 'tag-err' : 'tag-cn') + '">' + (u.disabled ? '禁用' : '正常') + '</span></td>' +
+      document.getElementById('adminUsersTbody').innerHTML = cachedAdminUsers.map(u => {
+        const isAdm = u.role === 'admin';
+        const allowed = Array.isArray(u.allowedModels) ? u.allowedModels : [];
+        const permTag = isAdm
+          ? '<span class="tag tag-gl">全部模型</span>'
+          : (u.modelScope === 'free_only'
+            ? '<span class="tag tag-cn" title="' + escapeHtml(allowed.join(', ')) + '">仅免费' + (allowed.length ? ' +' + allowed.length + '指定' : '') + '</span>'
+            : '<span class="tag tag-warn">不限模型</span>');
+        return '<tr><td><strong>' + escapeHtml(u.username) + '</strong></td><td>' + u.role + '</td><td>' + permTag + '</td><td style="font-family:monospace;font-size:11px">' + escapeHtml(u.apiKey) + '</td><td>' + (u.usedCreditToday||0) + ' / ' + (u.dailyCreditLimit || '不限') + '</td><td>' + (u.rpm || '不限') + '</td><td><span class="tag ' + (u.disabled ? 'tag-err' : 'tag-cn') + '">' + (u.disabled ? '禁用' : '正常') + '</span></td>' +
         '<td style="display:flex;gap:4px;flex-wrap:wrap">' +
           '<button class="btn btn-sm" onclick="adminResetKey(\\'' + u.username + '\\')">重置Key</button>' +
           '<button class="btn btn-sm" onclick="adminSetQuota(\\'' + u.username + '\\')">配额</button>' +
+          (!isAdm ? '<button class="btn btn-sm" onclick="adminEditPermissions(\\'' + u.username + '\\')">模型权限</button>' : '') +
           (u.username !== 'admin' ? '<button class="btn btn-sm btn-amber" onclick="adminToggleUser(\\'' + u.username + '\\',' + (!u.disabled) + ')">' + (u.disabled ? '启用' : '禁用') + '</button><button class="btn btn-sm btn-pink" onclick="adminDeleteUser(\\'' + u.username + '\\')">删</button>' : '') +
-        '</td></tr>'
-      ).join('');
+        '</td></tr>';
+      }).join('');
     }
     async function createTenantUser() {
-      const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: document.getElementById('newUserName').value.trim(), password: document.getElementById('newUserPass').value, role: document.getElementById('newUserRole').value, dailyCreditLimit: Number(document.getElementById('newUserQuota').value || 0), rpm: Number(document.getElementById('newUserRpm').value || 0) }) });
-      toast(res.ok ? '租户创建成功' : (res.error || '失败')); loadAdminUsers();
+      const role = document.getElementById('newUserRole').value;
+      const modelScope = role === 'admin' ? 'all' : (document.getElementById('newUserModelScope')?.value || 'free_only');
+      const allowedRaw = document.getElementById('newUserAllowedModels')?.value || '';
+      const allowedModels = role === 'admin' ? [] : allowedRaw.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
+      const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: document.getElementById('newUserName').value.trim(), password: document.getElementById('newUserPass').value, role, modelScope, allowedModels, dailyCreditLimit: Number(document.getElementById('newUserQuota').value || 0), rpm: Number(document.getElementById('newUserRpm').value || 0) }) });
+      toast(res.ok ? '租户创建成功 (Key: ' + (res.user?.apiKey || '') + ')' : (res.error || '失败')); loadAdminUsers();
+    }
+    async function quickShareFreeKey() {
+      const uname = await askPrompt('输入分享对象/用户名 (如 share_alice):', 'share_' + Math.random().toString(36).slice(2, 7));
+      if (!uname) return;
+      const allowedRaw = await askPrompt('除了免费模型 (x0.00 / auto-free / hy4free / hy3) 外，还允许哪些模型？(逗号分隔，留空表示仅免费):', document.getElementById('newUserAllowedModels')?.value || '');
+      if (allowedRaw === null) return;
+      const allowedModels = allowedRaw.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
+      const pass = 'wb_' + Math.random().toString(36).slice(2, 10);
+      const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: uname.trim(), password: pass, role: 'user', modelScope: 'free_only', allowedModels, dailyCreditLimit: 0, rpm: 20 }) });
+      if (!res.ok) { toast(res.error || '创建共享 Key 失败'); return; }
+      const info = 'Base URL: ' + location.origin + '/v1\\nAPI Key: ' + res.user.apiKey + '\\n权限: 仅免费模型' + (allowedModels.length ? ' + ' + allowedModels.join(', ') : '');
+      try { await navigator.clipboard.writeText(info); toast('共享免费 Key 已生成并复制到剪贴板'); } catch (_) { await askPrompt('已生成共享免费 Key（请复制）:', res.user.apiKey); }
+      loadAdminUsers();
+    }
+    async function adminEditPermissions(username) {
+      const cur = cachedAdminUsers.find(u => u.username === username) || {};
+      const onlyFree = await askConfirm('限制 "' + username + '" 为「仅免费模型 + 指定模型」模式？点取消将设为「不限模型」。');
+      const modelScope = onlyFree ? 'free_only' : 'all';
+      let allowedModels = [];
+      if (onlyFree) {
+        const curText = Array.isArray(cur.allowedModels) ? cur.allowedModels.join(', ') : '';
+        const input = await askPrompt('请输入额外允许的指定模型 (逗号分隔，留空表示仅免费模型):', curText);
+        if (input === null) return;
+        allowedModels = input.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
+      }
+      const res = await api('/admin/users/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, modelScope, allowedModels }) });
+      toast(res.ok ? '模型权限已更新' : (res.error || '更新失败'));
+      loadAdminUsers();
     }
     async function adminToggleUser(username, disabled) { await api('/admin/users/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, disabled }) }); loadAdminUsers(); }
     async function adminResetKey(username) { await api('/admin/users/reset_key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username }) }); toast('Key 已重置'); loadAdminUsers(); }

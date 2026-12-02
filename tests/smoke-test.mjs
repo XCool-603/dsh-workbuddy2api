@@ -941,7 +941,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.0.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.1.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1040,4 +1040,111 @@ try {
 }
 console.log('   ✓ WorkBuddy / VS Code .vsix OPC 打包、扩展激活、侧边栏与控制台 Webview 通信桥全部通过');
 
-console.log('\n🎉 所有 25 项自动化全功能验证测试全部通过！');
+// 26. 测试多租户模型访问权限隔离（仅允许免费模型 + 管理员设定模型）
+console.log('26. 测试分享免费额度与模型白名单权限拦截...');
+const tmpHome7 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-perm-'));
+const cfg7 = new ConfigStore({ webPassword: 'admin-pw' }, { dshHome: tmpHome7 });
+const um7 = new UserManager({ configStore: cfg7, dshHome: tmpHome7 });
+const shareUser = um7.createUser({
+  username: 'share_guest',
+  password: 'pw1234',
+  role: 'user',
+  modelScope: 'free_only',
+  allowedModels: ['cn:glm-5.3']
+});
+assert.strictEqual(shareUser.modelScope, 'free_only');
+assert.deepStrictEqual(shareUser.allowedModels, ['cn:glm-5.3']);
+assert.throws(() => um7.setUserPermissions('admin', { modelScope: 'free_only' }), '不得限制管理员模型范围');
+
+const store7 = new AccountStore({ dshHome: tmpHome7, skipDiscovery: true });
+store7.upsert({
+  account: { uid: 'acc-cn-7', nickname: 'cn7' },
+  auth: { realm: 'cn', accessToken: 'tok-cn7', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+});
+const sched7 = new Scheduler(store7, { configStore: cfg7 });
+const ledger7 = new UsageLedger({ dshHome: tmpHome7 });
+let upstreamCalledModels7 = [];
+const gw7 = new LoopbackGateway(
+  sched7,
+  {
+    async chatStream(_acc, reqBody) {
+      upstreamCalledModels7.push(reqBody.model);
+      const enc = new TextEncoder();
+      return {
+        ok: true,
+        status: 200,
+        bodyStream: new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(enc.encode('data: {"id":"1","choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'));
+            ctrl.close();
+          }
+        })
+      };
+    },
+    classifyError: () => ErrKind.NONE,
+    async fetchModels() { return []; }
+  },
+  ledger7,
+  { configStore: cfg7, userManager: um7, port: 0 }
+);
+const p7 = await gw7.start();
+try {
+  // /v1/models 应仅返回免费模型 + cn:glm-5.3
+  const mRes7 = await fetch(`http://127.0.0.1:${p7}/v1/models`, {
+    headers: { Authorization: `Bearer ${shareUser.apiKey}` }
+  });
+  assert.strictEqual(mRes7.status, 200);
+  const mJson7 = await mRes7.json();
+  const visibleIds7 = new Set((mJson7.data || []).map((x) => x.id));
+  assert.ok(visibleIds7.has('auto-free') && visibleIds7.has('cn:hy4free') && visibleIds7.has('cn:glm-5.3'), '受限用户 /v1/models 应可见免费模型与授权模型');
+  assert.ok(!visibleIds7.has('global:gpt-6.1-sol') && !visibleIds7.has('kling-video-v3') && !visibleIds7.has('cn:deepseek-v4.1-flash'), '受限用户 /v1/models 不得暴露未授权付费/视频模型');
+
+  // 禁止未授权付费模型 & Anthropic /v1/messages & 视频生成
+  const denyChat7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+    body: JSON.stringify({ model: 'global:gpt-6.1-sol', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+  });
+  assert.strictEqual(denyChat7.status, 403, '受限用户调用未授权付费模型必须返回 403');
+
+  const denyAnt7 = await fetch(`http://127.0.0.1:${p7}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': shareUser.apiKey },
+    body: JSON.stringify({ model: 'global:gpt-6-astra', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+  });
+  assert.strictEqual(denyAnt7.status, 403, '受限用户通过 /v1/messages 调用未授权模型必须返回 403');
+
+  const denyVid7 = await fetch(`http://127.0.0.1:${p7}/v1/videos/generations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+    body: JSON.stringify({ model: 'kling-video-v3', prompt: 'cat' })
+  });
+  assert.strictEqual(denyVid7.status, 403, '受限用户调用未授权视频模型必须返回 403');
+
+  // 允许 auto-free 与授权的 cn:glm-5.3，且 auto-free 不会回退到付费 deepseek-v4.1-flash
+  for (const okModel of ['auto-free', 'auto', 'cn:hy4free', 'cn:glm-5.3']) {
+    const okRes7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+      body: JSON.stringify({ model: okModel, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    assert.strictEqual(okRes7.status, 200, `受限用户调用允许模型 ${okModel} 应成功`);
+  }
+  assert.ok(!upstreamCalledModels7.some((m) => m.includes('deepseek-v4.1-flash') || m.includes('glm-4-flash')), `受限用户不得回退到付费模型: ${upstreamCalledModels7}`);
+
+  // 更新权限后即时生效
+  um7.setUserPermissions('share_guest', { modelScope: 'free_only', allowedModels: ['global:gpt-6.1-sol'] });
+  const denyGlmNow = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+    body: JSON.stringify({ model: 'cn:glm-5.3', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+  });
+  assert.strictEqual(denyGlmNow.status, 403, '收回权限后 cn:glm-5.3 应立刻返回 403');
+} finally {
+  gw7.stop();
+  sched7.stopAutoRoutines();
+  fs.rmSync(tmpHome7, { recursive: true, force: true });
+}
+console.log('   ✓ 分享免费额度、仅免费+设定模型白名单、/v1/models 过滤与 403 拦截测试全部通过');
+
+console.log('\n🎉 所有 26 项自动化全功能验证测试全部通过！');

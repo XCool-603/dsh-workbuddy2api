@@ -46,6 +46,68 @@ export function parseCookies(req) {
   return map;
 }
 
+export function normalizeModelScope(scope) {
+  const s = String(scope || '').trim().toLowerCase();
+  if (s === 'free_only' || s === 'free' || s === 'free_and_custom' || s === 'restricted') {
+    return 'free_only';
+  }
+  return 'all';
+}
+
+export function normalizeAllowedModels(input) {
+  const rawList = Array.isArray(input)
+    ? input
+    : String(input || '')
+        .split(/[\n,，]+/)
+        .map((x) => x.trim());
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const clean = String(item || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function stripModelRealmPrefix(modelId) {
+  const clean = String(modelId || '').trim();
+  const lower = clean.toLowerCase();
+  for (const prefix of ['global:', 'cn:', 'solo:', 'trae:']) {
+    if (lower.startsWith(prefix)) return clean.slice(prefix.length);
+  }
+  return clean;
+}
+
+export function matchesAllowedModelPattern(pattern, candidate) {
+  const p = String(pattern || '').trim().toLowerCase();
+  const c = String(candidate || '').trim().toLowerCase();
+  if (!p || !c) return false;
+  if (p === '*') return true;
+  const hasRealmPrefix = p.includes(':');
+  if (p.endsWith('*')) {
+    const prefix = p.slice(0, -1);
+    if (c.startsWith(prefix)) return true;
+    if (!hasRealmPrefix) {
+      return stripModelRealmPrefix(c).toLowerCase().startsWith(prefix);
+    }
+    return false;
+  }
+  if (p === c) return true;
+  if (!hasRealmPrefix) {
+    return stripModelRealmPrefix(c).toLowerCase() === p;
+  }
+  return false;
+}
+
+export function matchesAllowedModelList(allowedModels, candidate) {
+  if (!Array.isArray(allowedModels) || allowedModels.length === 0) return false;
+  return allowedModels.some((pat) => matchesAllowedModelPattern(pat, candidate));
+}
+
 export class UserManager {
   constructor(options = {}) {
     this.dshHome = options.dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
@@ -79,19 +141,22 @@ export class UserManager {
   }
 
   _normalizeUser(u) {
+    const role = u.role === 'admin' ? 'admin' : 'user';
     return {
       id: u.id || `u_${generateRandomHex(6)}`,
       username: String(u.username).trim().toLowerCase(),
       passwordHash: u.passwordHash || '',
       salt: u.salt || generateRandomHex(16),
-      role: u.role === 'admin' ? 'admin' : 'user',
+      role,
       apiKey: u.apiKey || generateUserApiKey(),
       disabled: Boolean(u.disabled),
       createdAt: u.createdAt || new Date().toISOString(),
       dailyCreditLimit: Math.max(0, Number(u.dailyCreditLimit || 0) || 0),
       usedCreditToday: Math.max(0, Number(u.usedCreditToday || 0) || 0),
       lastCreditDay: u.lastCreditDay || getTodayCST(),
-      rpm: Math.max(0, Number(u.rpm || 0) || 0)
+      rpm: Math.max(0, Number(u.rpm || 0) || 0),
+      modelScope: role === 'admin' ? 'all' : normalizeModelScope(u.modelScope || u.model_scope),
+      allowedModels: role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels || u.allowed_models)
     };
   }
 
@@ -240,7 +305,9 @@ export class UserManager {
       disabled: u.disabled,
       dailyCreditLimit: u.dailyCreditLimit,
       usedCreditToday: u.lastCreditDay === today ? u.usedCreditToday : 0,
-      rpm: u.rpm
+      rpm: u.rpm,
+      modelScope: u.role === 'admin' ? 'all' : normalizeModelScope(u.modelScope),
+      allowedModels: u.role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels)
     };
   }
 
@@ -275,7 +342,7 @@ export class UserManager {
     return { ok: true, user };
   }
 
-  createUser({ username, password, role = 'user', dailyCreditLimit = 0, rpm = 0 }) {
+  createUser({ username, password, role = 'user', dailyCreditLimit = 0, rpm = 0, modelScope = 'all', model_scope, allowedModels = [], allowed_models }) {
     const uname = String(username || '').trim().toLowerCase();
     if (!uname || uname.length < 2 || !/^[a-z0-9_.-]+$/.test(uname)) {
       throw new Error('用户名格式非法 (仅限 2 位以上字母/数字/._-)');
@@ -286,16 +353,23 @@ export class UserManager {
     if (!password || String(password).length < 4) {
       throw new Error('密码长度至少 4 位');
     }
+    const finalRole = role === 'admin' ? 'admin' : 'user';
+    const normScope = normalizeModelScope(modelScope || model_scope);
+    if (finalRole === 'admin' && normScope === 'free_only') {
+      throw new Error('管理员账号默认拥有全部模型权限，不能限制模型范围');
+    }
     const salt = generateRandomHex(16);
     const user = this._normalizeUser({
       id: `u_${generateRandomHex(6)}`,
       username: uname,
       passwordHash: hashPassword(password, salt),
       salt,
-      role: role === 'admin' ? 'admin' : 'user',
+      role: finalRole,
       apiKey: generateUserApiKey(),
       dailyCreditLimit,
-      rpm
+      rpm,
+      modelScope: finalRole === 'admin' ? 'all' : normScope,
+      allowedModels: finalRole === 'admin' ? [] : (allowedModels?.length ? allowedModels : allowed_models)
     });
     this.users.set(uname, user);
     this.byApiKey.set(user.apiKey, user);
@@ -326,6 +400,22 @@ export class UserManager {
     if (!u) throw new Error('用户不存在');
     u.dailyCreditLimit = Math.max(0, Number(dailyCreditLimit || 0) || 0);
     u.rpm = Math.max(0, Number(rpm || 0) || 0);
+    this._save();
+    return this._sanitizeUser(u);
+  }
+
+  setUserPermissions(username, { modelScope, model_scope, allowedModels, allowed_models } = {}) {
+    const u = this.users.get(String(username || '').toLowerCase());
+    if (!u) throw new Error('用户不存在');
+    const normScope = normalizeModelScope(modelScope !== undefined ? modelScope : model_scope);
+    if (u.role === 'admin' && normScope === 'free_only') {
+      throw new Error('管理员账号默认拥有全部模型权限，不能限制模型范围');
+    }
+    u.modelScope = u.role === 'admin' ? 'all' : normScope;
+    const rawAllowed = allowedModels !== undefined ? allowedModels : allowed_models;
+    if (rawAllowed !== undefined) {
+      u.allowedModels = u.role === 'admin' ? [] : normalizeAllowedModels(rawAllowed);
+    }
     this._save();
     return this._sanitizeUser(u);
   }

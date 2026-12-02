@@ -1460,6 +1460,18 @@ export function registerWebRoutes(ctx, deps) {
       }
     },
     {
+      path: '/plugins/dsh-workbuddy2api/admin/users/permissions',
+      handler: async (req, res) => {
+        try {
+          const body = await parseJsonBody(req);
+          const user = userManager.setUserPermissions(body.username, body);
+          sendJson(res, 200, { ok: true, user });
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err.message });
+        }
+      }
+    },
+    {
       path: '/plugins/dsh-workbuddy2api/admin/users/reset_password',
       handler: async (req, res) => {
         try {
