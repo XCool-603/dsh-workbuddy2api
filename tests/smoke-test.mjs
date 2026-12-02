@@ -941,7 +941,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.3.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.4.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1178,6 +1178,17 @@ try {
   const apiOnlyUser = um7.createUser({ username: 'api_only_u', password: 'pw1234', role: 'user', modelScope: 'free_only', apiOnly: true });
   assert.throws(() => um7.authenticate('api_only_u', 'pw1234', '127.0.0.1'), 'apiOnly 用户不得登录控制台');
   assert.strictEqual(apiOnlyUser.apiOnly, true);
+
+  // 普通/分享登录用户绝不能自行重置专属 API Key（仅管理员可重置）
+  registerWebRoutes(null, { scheduler: sched7, client: { async fetchModels() { return []; } }, ledger: ledger7, loopback: gw7, configStore: cfg7, userManager: um7 });
+  const webViewer7 = um7.createUser({ username: 'web_viewer_7', password: 'pw1234', role: 'user', modelScope: 'free_only', apiOnly: false });
+  const viewerAuth7 = um7.authenticate('web_viewer_7', 'pw1234', '127.0.0.1');
+  const resetSelfRes7 = await fetch(`http://127.0.0.1:${p7}/plugins/dsh-workbuddy2api/user/apikey/reset`, {
+    method: 'POST',
+    headers: { 'x-session-token': viewerAuth7.token }
+  });
+  assert.strictEqual(resetSelfRes7.status, 403, '普通/分享用户无权调用 user/apikey/reset 重置自己的 Key');
+  assert.strictEqual(um7.verifyApiRequest(webViewer7.apiKey, '').user?.username, 'web_viewer_7', '被拒绝后原 Key 必须保持有效');
 } finally {
   gw7.stop();
   sched7.stopAutoRoutines();

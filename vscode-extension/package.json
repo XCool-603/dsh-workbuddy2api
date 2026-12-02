@@ -2,7 +2,7 @@
   "name": "workbuddy2api-gateway",
   "displayName": "WorkBuddy 2API 网关与多号池控制台",
   "description": "在 WorkBuddy / CodeBuddy / VS Code 内自动拉起或接管本地多协议网关 (:7863)，提供侧边栏账号池概览、白蓝全功能控制台、OAuth 授权与每日签到猫猫福利引擎",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "publisher": "xcool-603",
   "license": "MIT",
   "icon": "media/icon.png",

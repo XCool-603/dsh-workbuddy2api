@@ -1280,6 +1280,10 @@ export function registerWebRoutes(ctx, deps) {
           sendJson(res, 401, { ok: false, error: '请先登录' });
           return;
         }
+        if (auth.user.role !== 'admin' && auth.user.username !== 'admin') {
+          sendJson(res, 403, { ok: false, error: '权限不足：分享账户或普通用户的 API Key 仅限管理员重置' });
+          return;
+        }
         const updated = userManager.resetUserApiKey(auth.user.username);
         sendJson(res, 200, { ok: true, apiKey: updated.apiKey, user: updated });
       }
