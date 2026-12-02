@@ -67,6 +67,15 @@ const BUILTIN_ZERO_CREDIT_MODELS = new Set([
 
 const FREE_ROUTE_ALIASES = new Set(['auto-free', 'free', 'free-auto', 'auto_free']);
 
+const KNOWN_PAID_MODELS = new Set([
+  'deepseek-v4.1-flash',
+  'deepseek-v4.1-flash-sg',
+  'deepseek-v4-flash',
+  'deepseek-chat',
+  'deepseek-reasoner',
+  'glm-4-flash'
+]);
+
 function isBuiltinZeroCreditModel(modelId) {
   const bare = stripModelRealmPrefix(modelId).toLowerCase();
   return BUILTIN_ZERO_CREDIT_MODELS.has(bare);
@@ -169,10 +178,44 @@ export class LoopbackGateway {
     this.discoveredModels = [];
     this.lastModelFetchAt = 0;
     this.videoTaskAccountMap = new Map(); // taskId -> { uid, model, createdAt, status }
+    this.observedPaidModels = new Set(
+      Array.isArray(this.configStore?.get('observedPaidModels'))
+        ? this.configStore.get('observedPaidModels').map((x) => String(x || '').trim().toLowerCase()).filter(Boolean)
+        : []
+    );
 
     this.server = null;
     this.actualPort = null;
     this.startedAt = Date.now();
+  }
+
+  isPaidModelOverride(modelId) {
+    const clean = String(modelId || '').trim().toLowerCase();
+    if (!clean) return false;
+    const bare = stripModelRealmPrefix(clean).toLowerCase();
+    if (KNOWN_PAID_MODELS.has(clean) || KNOWN_PAID_MODELS.has(bare)) return true;
+    return this.observedPaidModels.has(clean) || this.observedPaidModels.has(bare);
+  }
+
+  markObservedPaidModel(modelId, credit = 0) {
+    const clean = String(modelId || '').trim().toLowerCase();
+    if (!clean || isFreeRouteAlias(clean)) return;
+    const bare = stripModelRealmPrefix(clean).toLowerCase();
+    let changed = false;
+    for (const k of [clean, bare]) {
+      if (k && !this.observedPaidModels.has(k)) {
+        this.observedPaidModels.add(k);
+        changed = true;
+      }
+    }
+    if (changed) {
+      console.warn(`[smart-free-guard] 检测到模型 ${modelId} 实际扣费 (credit=${credit})，自动从免费模型清单降级为收费模型`);
+      if (this.configStore) {
+        try {
+          this.configStore.update({ observedPaidModels: [...this.observedPaidModels] });
+        } catch (_) {}
+      }
+    }
   }
 
   setDashboardHandler(fn) {
@@ -198,7 +241,7 @@ export class LoopbackGateway {
       enabledModels: Array.isArray(cfg.enabledModels) ? cfg.enabledModels : [...this.enabledModels],
       freeModels: Array.isArray(cfg.freeModels) && cfg.freeModels.length > 0
         ? cfg.freeModels
-        : ['global:hy4free', 'cn:hy4free', 'global:hy3', 'cn:hy3', 'global:deepseek-v4.1-flash-sg'],
+        : ['global:hy4free', 'cn:hy4free', 'global:hy3', 'cn:hy3'],
       promptMode: cfg.promptMode || 'none',
       promptText: cfg.promptText || '',
       streamIdleTimeoutMs: Math.max(10000, Number(cfg.streamIdleTimeoutMs || DEFAULT_STREAM_IDLE_TIMEOUT_MS)),
@@ -255,19 +298,18 @@ export class LoopbackGateway {
       ...(Array.isArray(freeModels) ? freeModels : []),
       ...(Array.isArray(modelRoutes['auto-free']) ? modelRoutes['auto-free'] : []),
       ...(Array.isArray(modelRoutes['free']) ? modelRoutes['free'] : []),
-      ...this.discoveredModels.filter((m) => m.isFree).map((m) => m.id),
+      ...this.discoveredModels.filter((m) => m.isFree && !this.isPaidModelOverride(m.id)).map((m) => m.id),
       'global:hy4free',
       'cn:hy4free',
-      'cn:deepseek-v4.1-flash',
-      'global:deepseek-v4.1-flash-sg',
-      'cn:glm-4-flash'
+      'global:hy3',
+      'cn:hy3'
     ];
 
     const deduped = [];
     const seen = new Set();
     for (const item of rawList) {
       const m = String(item || '').trim();
-      if (!m || seen.has(m)) continue;
+      if (!m || seen.has(m) || this.isPaidModelOverride(m)) continue;
       seen.add(m);
       deduped.push(m);
     }
@@ -456,7 +498,17 @@ export class LoopbackGateway {
     if (!includeDisabled && enabledSet) {
       list = list.filter((m) => enabledSet.has(m.id));
     }
-    return list;
+    return list.map((m) => {
+      if (this.isPaidModelOverride(m.id) && m.isFree) {
+        return {
+          ...m,
+          isFree: false,
+          credits: m.credits && !/^x?0(\.0+)?$/i.test(String(m.credits).trim()) ? m.credits : 'paid',
+          rate: m.rate && !/^x?0(\.0+)?$/i.test(String(m.rate).trim()) ? m.rate : '收费'
+        };
+      }
+      return m;
+    });
   }
 
   getModelsList(includeDisabled = false, includeBare = false) {
@@ -575,6 +627,7 @@ export class LoopbackGateway {
   _isConcreteCandidateFree(candidate, catalogMap = null) {
     const clean = String(candidate || '').trim();
     if (!clean) return false;
+    if (this.isPaidModelOverride(clean)) return false;
     if (isBuiltinZeroCreditModel(clean)) return true;
     const map = catalogMap || this.getModelCatalogMap();
     const bare = stripModelRealmPrefix(clean);
@@ -1032,6 +1085,9 @@ export class LoopbackGateway {
     }
 
     const quota = usage.quota;
+    if (usage.hasCredit && usage.credit > 0 && (!quota || Number(quota.percent || 0) < 100)) {
+      this.markObservedPaidModel(modelId, usage.credit);
+    }
     const isFree = Boolean(modelMeta?.isFree);
     if (!isFree) return;
 
