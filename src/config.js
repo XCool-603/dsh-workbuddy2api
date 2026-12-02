@@ -59,7 +59,7 @@ export const defaultConfig = {
   enabledModels: [],
   aliases: { ...DEFAULT_MODEL_ALIASES },
   modelRoutes: {},
-  freeModels: ['global:hy4free', 'cn:hy4free', 'global:hy3', 'cn:hy3', 'global:deepseek-v4.1-flash-sg', 'cn:deepseek-v4.1-flash'],
+  freeModels: ['global:hy4free', 'cn:hy4free', 'global:deepseek-v4.1-flash-sg', 'global:hy3', 'cn:hy3'],
   schedule: { ...defaultScheduleConfig },
   ipWhitelist: { ...defaultIPWhitelistConfig },
   alerts: { ...defaultAlertsConfig }

@@ -67,18 +67,43 @@ const BUILTIN_ZERO_CREDIT_MODELS = new Set([
 
 const FREE_ROUTE_ALIASES = new Set(['auto-free', 'free', 'free-auto', 'auto_free']);
 
-const KNOWN_PAID_MODELS = new Set([
+const KNOWN_PAID_CN_MODELS = new Set([
   'deepseek-v4.1-flash',
-  'deepseek-v4.1-flash-sg',
   'deepseek-v4-flash',
   'deepseek-chat',
   'deepseek-reasoner',
   'glm-4-flash'
 ]);
 
+function normalizeModelRealmAndBare(modelId) {
+  const clean = String(modelId || '').trim().toLowerCase();
+  if (!clean) return { realm: 'cn', bare: '', hasExplicitPrefix: false };
+  if (clean.startsWith('global:')) {
+    return { realm: 'global', bare: clean.slice('global:'.length), hasExplicitPrefix: true };
+  }
+  if (clean.startsWith('cn:')) {
+    return { realm: 'cn', bare: clean.slice('cn:'.length), hasExplicitPrefix: true };
+  }
+  const bare = stripModelRealmPrefix(clean).toLowerCase();
+  if (bare.endsWith('-sg')) {
+    return { realm: 'global', bare, hasExplicitPrefix: false };
+  }
+  return { realm: 'cn', bare, hasExplicitPrefix: false };
+}
+
 function isBuiltinZeroCreditModel(modelId) {
-  const bare = stripModelRealmPrefix(modelId).toLowerCase();
-  return BUILTIN_ZERO_CREDIT_MODELS.has(bare);
+  const clean = String(modelId || '').trim().toLowerCase();
+  if (!clean) return false;
+  const bare = stripModelRealmPrefix(clean).toLowerCase();
+  if (BUILTIN_ZERO_CREDIT_MODELS.has(bare)) return true;
+  // 国际版 (global) deepseek-v4.1-flash / deepseek-v4.1-flash-sg 官方免费
+  if (clean.startsWith('global:') && (bare === 'deepseek-v4.1-flash' || bare === 'deepseek-v4.1-flash-sg')) {
+    return true;
+  }
+  if (!clean.startsWith('cn:') && bare === 'deepseek-v4.1-flash-sg') {
+    return true;
+  }
+  return false;
 }
 
 function isFreeRouteAlias(modelId) {
@@ -192,24 +217,22 @@ export class LoopbackGateway {
   isPaidModelOverride(modelId) {
     const clean = String(modelId || '').trim().toLowerCase();
     if (!clean) return false;
-    const bare = stripModelRealmPrefix(clean).toLowerCase();
-    if (KNOWN_PAID_MODELS.has(clean) || KNOWN_PAID_MODELS.has(bare)) return true;
-    return this.observedPaidModels.has(clean) || this.observedPaidModels.has(bare);
+    const { realm, bare, hasExplicitPrefix } = normalizeModelRealmAndBare(clean);
+    if (realm === 'cn' && KNOWN_PAID_CN_MODELS.has(bare)) return true;
+    if (this.observedPaidModels.has(clean) || this.observedPaidModels.has(`${realm}:${bare}`)) return true;
+    if (!hasExplicitPrefix && this.observedPaidModels.has(bare)) return true;
+    return false;
   }
 
   markObservedPaidModel(modelId, credit = 0) {
     const clean = String(modelId || '').trim().toLowerCase();
     if (!clean || isFreeRouteAlias(clean)) return;
-    const bare = stripModelRealmPrefix(clean).toLowerCase();
-    let changed = false;
-    for (const k of [clean, bare]) {
-      if (k && !this.observedPaidModels.has(k)) {
-        this.observedPaidModels.add(k);
-        changed = true;
-      }
-    }
-    if (changed) {
-      console.warn(`[smart-free-guard] 检测到模型 ${modelId} 实际扣费 (credit=${credit})，自动从免费模型清单降级为收费模型`);
+    const hasPrefix = clean.startsWith('global:') || clean.startsWith('cn:');
+    const { realm, bare } = normalizeModelRealmAndBare(clean);
+    const key = hasPrefix ? clean : `${realm}:${bare}`;
+    if (key && !this.observedPaidModels.has(key)) {
+      this.observedPaidModels.add(key);
+      console.warn(`[smart-free-guard] 检测到模型 ${key} 实际扣费 (credit=${credit})，自动从免费模型清单降级为收费模型`);
       if (this.configStore) {
         try {
           this.configStore.update({ observedPaidModels: [...this.observedPaidModels] });
@@ -241,7 +264,7 @@ export class LoopbackGateway {
       enabledModels: Array.isArray(cfg.enabledModels) ? cfg.enabledModels : [...this.enabledModels],
       freeModels: Array.isArray(cfg.freeModels) && cfg.freeModels.length > 0
         ? cfg.freeModels
-        : ['global:hy4free', 'cn:hy4free', 'global:hy3', 'cn:hy3'],
+        : ['global:hy4free', 'cn:hy4free', 'global:deepseek-v4.1-flash-sg', 'global:hy3', 'cn:hy3'],
       promptMode: cfg.promptMode || 'none',
       promptText: cfg.promptText || '',
       streamIdleTimeoutMs: Math.max(10000, Number(cfg.streamIdleTimeoutMs || DEFAULT_STREAM_IDLE_TIMEOUT_MS)),
@@ -301,6 +324,7 @@ export class LoopbackGateway {
       ...this.discoveredModels.filter((m) => m.isFree && !this.isPaidModelOverride(m.id)).map((m) => m.id),
       'global:hy4free',
       'cn:hy4free',
+      'global:deepseek-v4.1-flash-sg',
       'global:hy3',
       'cn:hy3'
     ];
@@ -659,7 +683,7 @@ export class LoopbackGateway {
     if (isFreeRouteAlias(clean)) {
       return this.filterAllowedCandidates(user, clean, this.getFreeModelCandidates(), catalogMap).length > 0;
     }
-    if (isBuiltinZeroCreditModel(clean)) {
+    if (!this.isPaidModelOverride(clean) && isBuiltinZeroCreditModel(clean)) {
       return true;
     }
     const bare = stripModelRealmPrefix(clean).toLowerCase();

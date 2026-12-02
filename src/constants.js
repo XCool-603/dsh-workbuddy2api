@@ -41,7 +41,7 @@ export const PROVIDER_NAME = 'workbuddy';
 export const PROVIDER_ALIAS = 'workbuddy2api';
 export const SETTINGS_NS = 'settings.workbuddy2api';
 export const SIDEBAR_PANEL_ID = 'workbuddy2api-panel';
-export const SERVICE_VERSION = '1.3.4';
+export const SERVICE_VERSION = '1.3.5';
 export const GITHUB_REPO = 'XCool-603/dsh-workbuddy2api';
 
 export const DEFAULT_GATEWAY_PORT = 7863;
@@ -203,7 +203,7 @@ export const STATIC_MODELS = [
   mEntry({ id: 'global:gpt-6-luna', name: 'GPT-6-Luna (Global)', description: '高吞吐高性价比轻量任务模型', realm: 'global', contextWindow: 272000, maxTokens: 72000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh'], credits: 'x0.07' }),
   mEntry({ id: 'global:glm-5.3-flash', name: 'GLM-5.3-Flash (Global)', description: '原生多模态视觉与极速编程模型', realm: 'global', contextWindow: 1000000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.08' }),
   mEntry({ id: 'global:minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash (Global)', description: '原生多模态 Agent 与极速推理', realm: 'global', contextWindow: 200000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x0.08' }),
-  mEntry({ id: 'global:deepseek-v4.1-flash-sg', name: 'DeepSeek-V4.1-Flash (Global)', description: 'DeepSeek 旗舰模型，1M 上下文窗口，原生多模态', realm: 'global', contextWindow: 1000000, maxTokens: 128000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.11' }),
+  mEntry({ id: 'global:deepseek-v4.1-flash-sg', name: 'DeepSeek-V4.1-Flash (Global)', description: 'DeepSeek 旗舰模型，1M 上下文窗口，原生多模态，国际版免费', realm: 'global', contextWindow: 1000000, maxTokens: 128000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.00', badge: '免费' }),
   mEntry({ id: 'global:gpt-5.6-luna', name: 'GPT-5.6-Luna (Global)', description: 'OpenAI 轻量模型，响应快速', realm: 'global', contextWindow: 272000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x0.14' }),
   mEntry({ id: 'global:default-model', name: 'Auto (Global)', description: '快速响应，适合日常问答和简单任务', realm: 'global', contextWindow: 176000, maxTokens: 24000, supportsImages: true, credits: 'x0.15' }),
   mEntry({ id: 'global:hy4std', name: 'Hy4 Standard (Global)', description: '混元旗舰标准版', realm: 'global', contextWindow: 960000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.29' }),

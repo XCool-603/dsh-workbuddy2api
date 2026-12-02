@@ -941,7 +941,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.4.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.5.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1155,24 +1155,43 @@ try {
   });
   assert.strictEqual(fakeKeyRes7.status, 401, '伪造或失效的 sk-wb2a- Key 必须返回 401');
 
-  // deepseek-v4.1-flash 必须被判定为收费（即便 catalog/discovered 误标 x0.00 也拒绝未授权用户）
-  gw7.discoveredModels = [{ id: 'global:deepseek-v4.1-flash-sg', isFree: true, credits: 'x0.00', rate: 'x0.00' }, { id: 'cn:sneaky-paid', isFree: true, credits: 'x0.00', rate: 'x0.00' }];
-  um7.setUserPermissions('share_guest', { modelScope: 'free_only', allowedModels: [] });
-  const denyDsFlash7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
-    body: JSON.stringify({ model: 'global:deepseek-v4.1-flash-sg', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+  // 国际版 deepseek-v4.1-flash-sg / global:deepseek-v4.1-flash 免费可用；国内版 cn:deepseek-v4.1-flash 与裸 deepseek-v4.1-flash 收费拒绝（即便 catalog 误标 x0.00）
+  store7.upsert({
+    account: { uid: 'acc-gl-7', nickname: 'gl7' },
+    auth: { realm: 'global', accessToken: 'tok-gl7', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
   });
-  assert.strictEqual(denyDsFlash7.status, 403, 'deepseek-v4.1-flash 已调价收费，未授权时必须返回 403');
+  gw7.discoveredModels = [
+    { id: 'cn:deepseek-v4.1-flash', isFree: true, credits: 'x0.00', rate: 'x0.00' },
+    { id: 'cn:sneaky-paid', isFree: true, credits: 'x0.00', rate: 'x0.00' },
+    { id: 'global:sneaky-paid', isFree: true, credits: 'x0.00', rate: 'x0.00' }
+  ];
+  um7.setUserPermissions('share_guest', { modelScope: 'free_only', allowedModels: [] });
+  for (const freeGlobalModel of ['global:deepseek-v4.1-flash-sg', 'global:deepseek-v4.1-flash']) {
+    const okGlRes7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+      body: JSON.stringify({ model: freeGlobalModel, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    assert.strictEqual(okGlRes7.status, 200, `国际版 ${freeGlobalModel} 免费模型应放行返回 200`);
+  }
+  for (const paidCnModel of ['cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash']) {
+    const denyCnRes7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
+      body: JSON.stringify({ model: paidCnModel, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    assert.strictEqual(denyCnRes7.status, 403, `国内版 ${paidCnModel} 仍为收费模型，未授权时必须返回 403`);
+  }
 
-  // 运行时实测扣费自动降级：cn:sneaky-paid 一旦被观测到未满免费额度即扣费，立刻自动降级并拒绝 free_only 用户
+  // 运行时实测扣费自动降级（按 realm 隔离）：cn:sneaky-paid 扣费后降级为 403，且不误伤 global:sneaky-paid
   gw7._handleObservedUsageCost('acc-cn-7', 'cn:sneaky-paid', { isFree: true }, { hasCredit: true, credit: 0.12 }, '');
   const denySneaky7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
     body: JSON.stringify({ model: 'cn:sneaky-paid', stream: false, messages: [{ role: 'user', content: 'hi' }] })
   });
-  assert.strictEqual(denySneaky7.status, 403, '实测扣费后的模型必须自动从免费清单降级并返回 403');
+  assert.strictEqual(denySneaky7.status, 403, '实测扣费后的 cn:sneaky-paid 必须自动降级并返回 403');
+  assert.strictEqual(gw7.isPaidModelOverride('global:sneaky-paid'), false, 'cn 扣费观察不得误伤 global:sneaky-paid');
 
   // apiOnly 用户禁止登录控制台
   const apiOnlyUser = um7.createUser({ username: 'api_only_u', password: 'pw1234', role: 'user', modelScope: 'free_only', apiOnly: true });
