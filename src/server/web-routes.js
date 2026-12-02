@@ -191,6 +191,11 @@ export function registerWebRoutes(ctx, deps) {
         const force = u.searchParams.get('refresh') === '1';
         const dateParam = u.searchParams.get('date') || '';
         const sessionAuth = userManager ? userManager.checkWebAuth(req) : { ok: true, user: { username: 'admin', role: 'admin' } };
+        if (userManager && !sessionAuth.ok) {
+          sendJson(res, 401, { ok: false, authRequired: true, error: '请先登录控制台' });
+          return;
+        }
+        const isNonAdmin = Boolean(userManager && sessionAuth.user?.role !== 'admin');
 
         const all = store.getAll();
         const active = store.getActive();
@@ -232,30 +237,29 @@ export function registerWebRoutes(ctx, deps) {
           };
         }));
 
-        const balance = active ? await getAccountBalance(active, force) : null;
+        const balance = (!isNonAdmin && active) ? await getAccountBalance(active, force) : null;
         const cfg = getRuntimeCfg();
-        const visibleAccounts =
-          sessionAuth.ok && sessionAuth.user?.role === 'user' ? [] : accounts;
+        const visibleAccounts = isNonAdmin ? [] : accounts;
 
         sendJson(res, 200, {
           ok: true,
           serviceVersion: SERVICE_VERSION,
-          activeUid: store.activeUid,
+          activeUid: isNonAdmin ? '' : store.activeUid,
           accounts: visibleAccounts,
           balance,
-          summary,
+          summary: isNonAdmin ? null : summary,
           gatewayPort: loopback.actualPort || loopback.preferredPort,
-          aliases: { ...DEFAULT_MODEL_ALIASES, ...(cfg.aliases || {}) },
-          modelRoutes: cfg.modelRoutes || {},
+          aliases: isNonAdmin ? {} : { ...DEFAULT_MODEL_ALIASES, ...(cfg.aliases || {}) },
+          modelRoutes: isNonAdmin ? {} : (cfg.modelRoutes || {}),
           autoFreeEnabled: cfg.autoFreeEnabled !== false,
-          freeCandidates: loopback.getFreeModelCandidates(),
-          enabledModels: cfg.enabledModels || Array.from(loopback.enabledModels),
-          freeModels: cfg.freeModels || [],
+          freeCandidates: isNonAdmin ? [] : loopback.getFreeModelCandidates(),
+          enabledModels: isNonAdmin ? [] : (cfg.enabledModels || Array.from(loopback.enabledModels)),
+          freeModels: isNonAdmin ? [] : (cfg.freeModels || []),
           discoveredModelsCount: loopback.discoveredModels?.length || 0,
-          inFlightRequests: scheduler.getInFlightRequests(),
-          wafIpBlocked: scheduler.wafIPGate.active(),
-          degradeActive: scheduler.degradeGate.active(),
-          runtimeNetwork: {
+          inFlightRequests: isNonAdmin ? [] : scheduler.getInFlightRequests(),
+          wafIpBlocked: isNonAdmin ? false : scheduler.wafIPGate.active(),
+          degradeActive: isNonAdmin ? false : scheduler.degradeGate.active(),
+          runtimeNetwork: isNonAdmin ? {} : {
             detectedIPs: detectRuntimeIPs(),
             clientIP: extractTrustedClientIP(req)
           },
@@ -265,9 +269,9 @@ export function registerWebRoutes(ctx, deps) {
             currentUser: sessionAuth.user || null,
             allowRegister: Boolean(cfg.allowRegister)
           },
-          alertHistory: alertManager?.history || [],
-          config: cfg,
-          stats: ledger.getStats(loopback.getModelCatalogMap(), dateParam)
+          alertHistory: isNonAdmin ? [] : (alertManager?.history || []),
+          config: isNonAdmin ? {} : cfg,
+          stats: isNonAdmin ? {} : ledger.getStats(loopback.getModelCatalogMap(), dateParam)
         });
       }
     },

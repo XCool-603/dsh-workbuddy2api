@@ -657,6 +657,9 @@ export class LoopbackGateway {
     if (isVideoModelId(id) || stripModelRealmPrefix(id).toLowerCase() === 'dsh') {
       return matchesAllowedModelList(user.allowedModels, id);
     }
+    if (entry?.owned_by === 'workbuddy2api-alias' || entry?.owned_by === 'workbuddy2api-route') {
+      return matchesAllowedModelList(user.allowedModels, id);
+    }
     if (entry?.is_free) return true;
     return this.isUserModelAllowed(user, id, catalogMap);
   }
@@ -822,7 +825,19 @@ export class LoopbackGateway {
           return;
         }
 
+        const isAdminRequest = !req._wbUser || req._wbUser.role === 'admin';
+        const rejectNonAdmin = () => {
+          sendJson(res, 403, {
+            error: {
+              message: 'Admin privileges required for this endpoint',
+              type: 'admin_required',
+              code: 'admin_required'
+            }
+          });
+        };
+
         if (req.method === 'GET' && pathname === '/status') {
+          if (!isAdminRequest) { rejectNonAdmin(); return; }
           sendJson(res, 200, this.getStatusPayload());
           return;
         }
@@ -830,6 +845,7 @@ export class LoopbackGateway {
         // 4.1 运维账号停用/恢复/复活 API (/admin/accounts/:uid/{disable,enable,revive})
         const adminMatch = pathname.match(/^\/admin\/accounts\/([^/]+)\/(disable|enable|revive)$/);
         if (req.method === 'POST' && adminMatch) {
+          if (!isAdminRequest) { rejectNonAdmin(); return; }
           const targetUid = decodeURIComponent(adminMatch[1]);
           const action = adminMatch[2];
           const body = await readJsonBody(req, res) || {};
@@ -858,6 +874,7 @@ export class LoopbackGateway {
 
         // 5. 用量统计接口
         if (req.method === 'GET' && pathname === '/v1/stats') {
+          if (!isAdminRequest) { rejectNonAdmin(); return; }
           const allAcc = this.scheduler.store.getAll();
           const dateParam = url.searchParams.get('date') || '';
           sendJson(res, 200, {
@@ -873,6 +890,7 @@ export class LoopbackGateway {
         }
 
         if (req.method === 'POST' && pathname === '/v1/stats/reset') {
+          if (!isAdminRequest) { rejectNonAdmin(); return; }
           this.ledger.reset();
           sendJson(res, 200, { ok: true, message: '用量账本已清空' });
           return;
@@ -946,6 +964,7 @@ export class LoopbackGateway {
           req.method === 'GET' &&
           (pathname === '/v1/videos/tasks' || pathname === '/v2/videos/tasks')
         ) {
+          if (!isAdminRequest) { rejectNonAdmin(); return; }
           sendJson(res, 200, {
             object: 'list',
             data: [...this.videoTaskAccountMap.entries()].map(([id, info]) => ({ id, ...info }))
@@ -955,7 +974,18 @@ export class LoopbackGateway {
 
         const videoMatch = pathname.match(/^\/v[12]\/videos\/(?:tasks|generations)\/([^/]+)$/);
         if (req.method === 'GET' && videoMatch) {
-          await this.handleVideoQuery(res, decodeURIComponent(videoMatch[1]));
+          const vId = decodeURIComponent(videoMatch[1]);
+          const taskMeta = this.videoTaskAccountMap.get(vId);
+          if (!isAdminRequest) {
+            const allowedVid =
+              matchesAllowedModelList(req._wbUser.allowedModels, taskMeta?.model || 'kling-video-v3') ||
+              matchesAllowedModelList(req._wbUser.allowedModels, 'cn:kling-video-v3');
+            if (!allowedVid) {
+              sendJson(res, 403, { error: { message: 'Model access denied for video tasks', type: 'model_not_allowed', code: 'model_not_allowed' } });
+              return;
+            }
+          }
+          await this.handleVideoQuery(res, vId);
           return;
         }
 

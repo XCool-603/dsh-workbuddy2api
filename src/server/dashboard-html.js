@@ -1870,7 +1870,7 @@ export function renderConsoleHtml(opts = {}) {
       if (allowedRaw === null) return;
       const allowedModels = allowedRaw.split(/[\\n,，]+/).map(s => s.trim()).filter(Boolean);
       const pass = 'wb_' + Math.random().toString(36).slice(2, 10);
-      const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: uname.trim(), password: pass, role: 'user', modelScope: 'free_only', allowedModels, dailyCreditLimit: 0, rpm: 20 }) });
+      const res = await api('/admin/users/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: uname.trim(), password: pass, role: 'user', modelScope: 'free_only', allowedModels, apiOnly: true, dailyCreditLimit: 0, rpm: 20 }) });
       if (!res.ok) { toast(res.error || '创建共享 Key 失败'); return; }
       const info = 'Base URL: ' + location.origin + '/v1\\nAPI Key: ' + res.user.apiKey + '\\n权限: 仅免费模型' + (allowedModels.length ? ' + ' + allowedModels.join(', ') : '');
       try { await navigator.clipboard.writeText(info); toast('共享免费 Key 已生成并复制到剪贴板'); } catch (_) { await askPrompt('已生成共享免费 Key（请复制）:', res.user.apiKey); }

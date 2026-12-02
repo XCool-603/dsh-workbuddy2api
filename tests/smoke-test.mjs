@@ -941,7 +941,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.1.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.2.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1140,6 +1140,25 @@ try {
     body: JSON.stringify({ model: 'cn:glm-5.3', stream: false, messages: [{ role: 'user', content: 'hi' }] })
   });
   assert.strictEqual(denyGlmNow.status, 403, '收回权限后 cn:glm-5.3 应立刻返回 403');
+
+  // 安全隔离：共享 Key 绝不能访问 /status 或 /v1/stats 暴露账号信息，未知 sk-wb2a-* Key 绝不能当默认管理员放行
+  const stForbid7 = await fetch(`http://127.0.0.1:${p7}/status`, {
+    headers: { Authorization: `Bearer ${shareUser.apiKey}` }
+  });
+  assert.strictEqual(stForbid7.status, 403, '受限用户访问 /status 必须返回 403');
+  const statsForbid7 = await fetch(`http://127.0.0.1:${p7}/v1/stats`, {
+    headers: { Authorization: `Bearer ${shareUser.apiKey}` }
+  });
+  assert.strictEqual(statsForbid7.status, 403, '受限用户访问 /v1/stats 必须返回 403');
+  const fakeKeyRes7 = await fetch(`http://127.0.0.1:${p7}/v1/models`, {
+    headers: { Authorization: 'Bearer sk-wb2a-nonexistent0000000000000000' }
+  });
+  assert.strictEqual(fakeKeyRes7.status, 401, '伪造或失效的 sk-wb2a- Key 必须返回 401');
+
+  // apiOnly 用户禁止登录控制台
+  const apiOnlyUser = um7.createUser({ username: 'api_only_u', password: 'pw1234', role: 'user', modelScope: 'free_only', apiOnly: true });
+  assert.throws(() => um7.authenticate('api_only_u', 'pw1234', '127.0.0.1'), 'apiOnly 用户不得登录控制台');
+  assert.strictEqual(apiOnlyUser.apiOnly, true);
 } finally {
   gw7.stop();
   sched7.stopAutoRoutines();

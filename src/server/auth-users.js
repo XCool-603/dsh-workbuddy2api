@@ -156,7 +156,8 @@ export class UserManager {
       lastCreditDay: u.lastCreditDay || getTodayCST(),
       rpm: Math.max(0, Number(u.rpm || 0) || 0),
       modelScope: role === 'admin' ? 'all' : normalizeModelScope(u.modelScope || u.model_scope),
-      allowedModels: role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels || u.allowed_models)
+      allowedModels: role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels || u.allowed_models),
+      apiOnly: role === 'admin' ? false : Boolean(u.apiOnly || u.api_only)
     };
   }
 
@@ -228,7 +229,10 @@ export class UserManager {
         createdAt: u.createdAt,
         dailyCreditLimit: u.dailyCreditLimit,
         usedCreditToday: Number(usedToday.toFixed(2)),
-        rpm: u.rpm
+        rpm: u.rpm,
+        modelScope: u.role === 'admin' ? 'all' : normalizeModelScope(u.modelScope),
+        allowedModels: u.role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels),
+        apiOnly: u.role === 'admin' ? false : Boolean(u.apiOnly)
       };
     });
   }
@@ -249,6 +253,9 @@ export class UserManager {
     }
     if (user.disabled) {
       throw new Error('账号已被管理员禁用');
+    }
+    if (user.apiOnly) {
+      throw new Error('该密钥仅限 API 调用，禁止登录 Web 控制台');
     }
 
     const cfgPw = this.configStore?.get('webPassword') || '';
@@ -307,7 +314,8 @@ export class UserManager {
       usedCreditToday: u.lastCreditDay === today ? u.usedCreditToday : 0,
       rpm: u.rpm,
       modelScope: u.role === 'admin' ? 'all' : normalizeModelScope(u.modelScope),
-      allowedModels: u.role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels)
+      allowedModels: u.role === 'admin' ? [] : normalizeAllowedModels(u.allowedModels),
+      apiOnly: u.role === 'admin' ? false : Boolean(u.apiOnly)
     };
   }
 
@@ -342,7 +350,7 @@ export class UserManager {
     return { ok: true, user };
   }
 
-  createUser({ username, password, role = 'user', dailyCreditLimit = 0, rpm = 0, modelScope = 'all', model_scope, allowedModels = [], allowed_models }) {
+  createUser({ username, password, role = 'user', dailyCreditLimit = 0, rpm = 0, modelScope = 'all', model_scope, allowedModels = [], allowed_models, apiOnly = false, api_only }) {
     const uname = String(username || '').trim().toLowerCase();
     if (!uname || uname.length < 2 || !/^[a-z0-9_.-]+$/.test(uname)) {
       throw new Error('用户名格式非法 (仅限 2 位以上字母/数字/._-)');
@@ -355,8 +363,12 @@ export class UserManager {
     }
     const finalRole = role === 'admin' ? 'admin' : 'user';
     const normScope = normalizeModelScope(modelScope || model_scope);
+    const finalApiOnly = Boolean(apiOnly ?? api_only);
     if (finalRole === 'admin' && normScope === 'free_only') {
       throw new Error('管理员账号默认拥有全部模型权限，不能限制模型范围');
+    }
+    if (finalRole === 'admin' && finalApiOnly) {
+      throw new Error('管理员账号不能设为纯 API 禁止登录模式');
     }
     const salt = generateRandomHex(16);
     const user = this._normalizeUser({
@@ -369,7 +381,8 @@ export class UserManager {
       dailyCreditLimit,
       rpm,
       modelScope: finalRole === 'admin' ? 'all' : normScope,
-      allowedModels: finalRole === 'admin' ? [] : (allowedModels?.length ? allowedModels : allowed_models)
+      allowedModels: finalRole === 'admin' ? [] : (allowedModels?.length ? allowedModels : allowed_models),
+      apiOnly: finalRole === 'admin' ? false : finalApiOnly
     });
     this.users.set(uname, user);
     this.byApiKey.set(user.apiKey, user);
@@ -404,17 +417,24 @@ export class UserManager {
     return this._sanitizeUser(u);
   }
 
-  setUserPermissions(username, { modelScope, model_scope, allowedModels, allowed_models } = {}) {
+  setUserPermissions(username, { modelScope, model_scope, allowedModels, allowed_models, apiOnly, api_only } = {}) {
     const u = this.users.get(String(username || '').toLowerCase());
     if (!u) throw new Error('用户不存在');
     const normScope = normalizeModelScope(modelScope !== undefined ? modelScope : model_scope);
     if (u.role === 'admin' && normScope === 'free_only') {
       throw new Error('管理员账号默认拥有全部模型权限，不能限制模型范围');
     }
+    const rawApiOnly = apiOnly !== undefined ? apiOnly : api_only;
+    if (u.role === 'admin' && rawApiOnly) {
+      throw new Error('管理员账号不能设为纯 API 禁止登录模式');
+    }
     u.modelScope = u.role === 'admin' ? 'all' : normScope;
     const rawAllowed = allowedModels !== undefined ? allowedModels : allowed_models;
     if (rawAllowed !== undefined) {
       u.allowedModels = u.role === 'admin' ? [] : normalizeAllowedModels(rawAllowed);
+    }
+    if (rawApiOnly !== undefined) {
+      u.apiOnly = u.role === 'admin' ? false : Boolean(rawApiOnly);
     }
     this._save();
     return this._sanitizeUser(u);
@@ -472,8 +492,11 @@ export class UserManager {
 
     const user = this.byApiKey.get(key);
     if (!user) {
+      if (key.startsWith('sk-wb2a-') || this.users.size > 1) {
+        return { ok: false, status: 401, message: 'Invalid gateway API key' };
+      }
       if (!hasGlobalKey) {
-        // 未开启全局网关 Key 且传了任意占位 key 时（常见 OpenAI SDK 默认 "sk-xxx"），允许以本地默认放行
+        // 未开启全局网关 Key 且尚未创建租户时，允许以本地默认占位 Key 放行
         return { ok: true, user: null };
       }
       return { ok: false, status: 401, message: 'Invalid gateway API key' };
