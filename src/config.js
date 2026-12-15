@@ -53,6 +53,10 @@ export const defaultConfig = {
   autoTasks: true,
   autoRefreshToken: true,
   autoFreeEnabled: true,
+  expiringSoonHours: 168,
+  idleWeightPerHour: 0.5,
+  idleWeightMax: 5.0,
+  costExploreIntervalMs: 30 * 60 * 1000,
   promptMode: 'none', // 'none' | 'passthrough' | 'append' | 'replace' | 'custom'
   promptText: '',
   proxy: '',

@@ -3,6 +3,7 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { copyToClipboard } from '../utils/clipboard.js';
 
 let cachedCreatePortal = undefined;
 function renderInBody(node) {
@@ -128,20 +129,11 @@ export function ComposerDock() {
     e?.preventDefault?.();
     e?.stopPropagation?.();
     const url = `http://127.0.0.1:${gatewayPort}/v1`;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(url);
-      } else {
-        const input = document.createElement('input');
-        input.value = url;
-        document.body.appendChild(input);
-        input.select();
-        document.execCommand('copy');
-        document.body.removeChild(input);
-      }
+    const ok = await copyToClipboard(url);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch (_) {}
+    }
   };
 
   const formattedRemain = typeof balance?.remain === 'number'
@@ -174,15 +166,22 @@ export function ComposerDock() {
       >
         <svg
           viewBox="0 0 24 24"
-          width="14"
-          height="14"
+          width="15"
+          height="15"
           fill="none"
           stroke="currentColor"
-          strokeWidth="1.9"
+          strokeWidth="1.8"
           strokeLinecap="round"
           strokeLinejoin="round"
         >
-          <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+          <path d="M12 4v3" />
+          <circle cx="12" cy="3" r="1" fill="currentColor" stroke="none" />
+          <rect x="5" y="7" width="14" height="12" rx="4" />
+          <path d="M3 12v2" />
+          <path d="M21 12v2" />
+          <circle cx="9.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+          <circle cx="14.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+          <path d="M9.5 15.5h5" />
         </svg>
         <span className={`wb2a-dock-mini-dot ${online ? 'is-online' : 'is-offline'}`} />
       </button>

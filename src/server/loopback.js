@@ -284,6 +284,21 @@ export class LoopbackGateway {
     };
   }
 
+  getFreeRealmsForModel(modelId, catalogMap = null) {
+    const clean = String(modelId || '').trim();
+    if (!clean || /^(cn|global|solo|trae):/i.test(clean)) return [];
+    const bare = stripModelRealmPrefix(clean);
+    const map = catalogMap || this.getModelCatalogMap();
+    const realms = [];
+    for (const r of ['global', 'cn']) {
+      const m = map.get(`${r}:${bare}`);
+      if (m && m.isFree && !this.isPaidModelOverride(`${r}:${bare}`)) {
+        realms.push(r);
+      }
+    }
+    return realms;
+  }
+
   getModelCatalogMap() {
     const map = new Map();
     for (const m of this.getMergedModels(true)) {
@@ -336,6 +351,7 @@ export class LoopbackGateway {
       ...this.discoveredModels.filter((m) => m.isFree && !this.isPaidModelOverride(m.id)).map((m) => m.id),
       'global:hy4free',
       'cn:hy4free',
+      'global:deepseek-v4.1-flash',
       'global:deepseek-v4.1-flash-sg',
       'global:hy3',
       'cn:hy3'
@@ -1149,8 +1165,13 @@ export class LoopbackGateway {
   _handleObservedUsageCost(accUid, modelId, modelMeta, usage, sessionKey) {
     if (!accUid || !usage) return;
 
-    if (usage.hasCredit && usage.credit > 0) {
-      this.scheduler.deductAccountCredits(accUid, usage.credit);
+    if (usage.hasCredit) {
+      if (typeof this.scheduler.noteModelCost === 'function') {
+        this.scheduler.noteModelCost(accUid, modelId, usage.credit, usage.totalTokens || 0);
+      }
+      if (usage.credit > 0) {
+        this.scheduler.deductAccountCredits(accUid, usage.credit);
+      }
     }
 
     const quota = usage.quota;
@@ -1188,14 +1209,18 @@ export class LoopbackGateway {
   async executeChatPipeline(req, res, body, protocol = 'chat', requestedModel = '') {
     const reqUser = req._wbUser || null;
     const catalogMap = this.getModelCatalogMap();
+    const runtimeCfg = this._getRuntimeConfig();
     let rawModel = String(requestedModel || body.model || '').trim();
-    if (!rawModel || (this._isUserRestricted(reqUser) && (rawModel.toLowerCase() === 'auto' || rawModel.toLowerCase() === 'default-model'))) {
+    const isAutoGeneric = rawModel === '' || rawModel.toLowerCase() === 'auto' || rawModel.toLowerCase() === 'default-model';
+    if (isAutoGeneric && (this._isUserRestricted(reqUser) || runtimeCfg.autoFreeEnabled !== false)) {
       if (this.isUserModelAllowed(reqUser, 'auto-free', catalogMap)) {
         rawModel = 'auto-free';
       } else if (normalizeModelScope(reqUser?.modelScope) === 'custom' && !rawModel) {
         const firstExact = (reqUser?.allowedModels || []).find((m) => m && !String(m).includes('*'));
         if (firstExact) rawModel = firstExact;
       }
+    } else if (isAutoGeneric) {
+      rawModel = 'cn:deepseek-v4.1-flash';
     }
     if (!this.isUserModelAllowed(reqUser, rawModel, catalogMap)) {
       const denyMsg = `Model "${requestedModel || body.model || rawModel}" is not allowed for this API key (only free models and admin-approved models are permitted)`;
@@ -1220,7 +1245,6 @@ export class LoopbackGateway {
     const reqHasImage = requestHasImagePart(baseBody);
     const isStream = Boolean(baseBody.stream);
     const reqId = `chatcmpl-${Date.now()}`;
-    const runtimeCfg = this._getRuntimeConfig();
 
     const explicitSession = extractSessionKey(req.headers, baseBody);
     const sessionKey = explicitSession || stickyFallbackKey(baseBody) || '';
@@ -1260,6 +1284,7 @@ export class LoopbackGateway {
         workingBody = { ...baseBody, model: actualModel };
         this.applyPromptMode(workingBody);
 
+        const freeRealms = this.getFreeRealmsForModel(actualModel, catalogMap);
         let attemptSuccess = false;
         while (!attemptSuccess) {
           try {
@@ -1272,7 +1297,12 @@ export class LoopbackGateway {
                   abortController: ctrl
                 };
               },
-              { sessionKey, isFree: Boolean(modelMeta?.isFree) }
+              {
+                sessionKey,
+                isFree: Boolean(modelMeta?.isFree),
+                freeRealms,
+                hasBackupCandidate: candIdx < candidates.length - 1
+              }
             );
             attemptSuccess = true;
           } catch (innerErr) {
@@ -1875,6 +1905,9 @@ export class LoopbackGateway {
       try {
         const upRes = execution.data;
         const credit = Number(upRes?.usage?.credit || 0);
+        if (upRes?.usage && upRes.usage.credit !== undefined && typeof this.scheduler.noteModelCost === 'function') {
+          this.scheduler.noteModelCost(execution.account.account.uid, bareModel, credit, upRes.usage.total_tokens || 0);
+        }
         if (credit > 0) {
           this.scheduler.deductAccountCredits(execution.account.account.uid, credit);
           if (this.userManager && reqUser) {

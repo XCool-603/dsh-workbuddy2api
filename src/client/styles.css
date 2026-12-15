@@ -11,6 +11,9 @@
   padding: 18px;
   margin-bottom: 16px;
   box-shadow: 0 4px 16px rgba(15, 35, 75, 0.05);
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 .wb2a-header {
@@ -150,14 +153,44 @@
   padding: 6px 10px;
   color: #0f172a;
   font-size: 12px;
+  font-family: inherit;
+  line-height: 1.45;
+  min-height: 30px;
   width: 100%;
   box-sizing: border-box;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+  pointer-events: auto !important;
+  cursor: text;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.wb2a-input::placeholder {
+  color: #94a3b8;
+  opacity: 1;
+}
+
+textarea.wb2a-input {
+  min-height: 68px;
+  resize: vertical;
+  overflow-y: auto;
+  word-break: break-word;
+}
+
+select.wb2a-input {
+  cursor: pointer;
 }
 
 .wb2a-input:focus {
   outline: none;
   border-color: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+}
+
+.wb2a-btn-copied {
+  background: #ecfdf5 !important;
+  color: #059669 !important;
+  border-color: #a7f3d0 !important;
 }
 
 .wb2a-grid-stats {
@@ -666,4 +699,132 @@
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+.wb2a-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 10060;
+  max-width: 340px;
+  padding: 8px 13px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.28);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+  animation: wb2a-pop-fade-in 0.15s ease-out;
+}
+
+@media (max-width: 720px) {
+  .wb2a-grid-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wb2a-summary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .wb2a-card {
+    background: #0f172a;
+    border-color: #334155;
+    color: #e2e8f0;
+  }
+  .wb2a-header,
+  .wb2a-tabs {
+    border-color: #334155;
+  }
+  .wb2a-title {
+    color: #60a5fa;
+  }
+  .wb2a-tab-btn {
+    color: #94a3b8;
+  }
+  .wb2a-tab-btn:hover {
+    background: #1e293b;
+    color: #60a5fa;
+  }
+  .wb2a-realm-card,
+  .wb2a-account-item,
+  .wb2a-stat-box,
+  .wb2a-code {
+    background: #1e293b;
+    border-color: #334155;
+    color: #e2e8f0;
+  }
+  .wb2a-account-item.active {
+    background: rgba(37, 99, 235, 0.18);
+    border-color: rgba(96, 165, 250, 0.45);
+  }
+  .wb2a-input {
+    background: #0f172a;
+    border-color: #475569;
+    color: #f1f5f9;
+    color-scheme: dark;
+  }
+  .wb2a-input:focus {
+    border-color: #60a5fa;
+    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.22);
+  }
+  .wb2a-modal {
+    background: #0f172a;
+    border-color: #334155;
+    color: #f1f5f9;
+  }
+  .wb2a-btn-secondary {
+    background: #1e293b;
+    border-color: #475569;
+    color: #e2e8f0;
+  }
+}
+
+[data-theme='dark'] .wb2a-card,
+[data-color-mode='dark'] .wb2a-card,
+.dark .wb2a-card,
+[data-theme='dark'] .wb2a-modal,
+[data-color-mode='dark'] .wb2a-modal,
+.dark .wb2a-modal {
+  background: #0f172a !important;
+  border-color: #334155 !important;
+  color: #e2e8f0 !important;
+}
+
+[data-theme='dark'] .wb2a-realm-card,
+[data-color-mode='dark'] .wb2a-realm-card,
+.dark .wb2a-realm-card,
+[data-theme='dark'] .wb2a-account-item,
+[data-color-mode='dark'] .wb2a-account-item,
+.dark .wb2a-account-item,
+[data-theme='dark'] .wb2a-stat-box,
+[data-color-mode='dark'] .wb2a-stat-box,
+.dark .wb2a-stat-box,
+[data-theme='dark'] .wb2a-code,
+[data-color-mode='dark'] .wb2a-code,
+.dark .wb2a-code {
+  background: #1e293b !important;
+  border-color: #334155 !important;
+  color: #e2e8f0 !important;
+}
+
+[data-theme='dark'] .wb2a-input,
+[data-color-mode='dark'] .wb2a-input,
+.dark .wb2a-input {
+  background: #0f172a !important;
+  border-color: #475569 !important;
+  color: #f1f5f9 !important;
+  color-scheme: dark;
+}
+
+[data-theme='dark'] .wb2a-btn-secondary,
+[data-color-mode='dark'] .wb2a-btn-secondary,
+.dark .wb2a-btn-secondary {
+  background: #1e293b !important;
+  border-color: #475569 !important;
+  color: #e2e8f0 !important;
 }

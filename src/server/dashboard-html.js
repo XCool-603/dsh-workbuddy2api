@@ -84,7 +84,9 @@ const SHARED_CSS = `
   input, select, textarea {
     background: #ffffff; border: 1px solid #cbd5e1; color: var(--text);
     padding: 7px 10px; border-radius: 8px; font-size: 12px; font-family: inherit;
+    line-height: 1.45; user-select: text; -webkit-user-select: text;
   }
+  textarea { min-height: 64px; resize: vertical; }
   input:focus, select:focus, textarea:focus {
     outline: none; border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
   }
@@ -1700,20 +1702,52 @@ export function renderConsoleHtml(opts = {}) {
     }
     async function resetUsage() { if (!(await askConfirm('确认清空全部统计账本吗？'))) return; await api('/stats/reset', { method: 'POST' }); toast('已清空'); loadUsage(); }
 
-    function copyText(text, label) {
+    async function copyText(text, label) {
+      const value = String(text ?? '');
       if (typeof window.__wb2aCopyText === 'function') {
-        window.__wb2aCopyText(text, label);
+        window.__wb2aCopyText(value, label);
         toast('已复制 ' + label);
-        return;
+        return true;
       }
-      if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => toast('已复制 ' + label)).catch(() => {});
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(value);
+          toast('已复制 ' + label);
+          return true;
+        } catch (_) {}
+      }
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      let ok = false;
+      try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        ok = document.execCommand('copy');
+      } catch (_) {
+        ok = false;
+      } finally {
+        document.body.removeChild(ta);
+      }
+      if (ok) {
+        toast('已复制 ' + label);
+        return true;
+      }
+      askPrompt('无法自动写入剪贴板，请手动复制 ' + label + ':', value);
+      return false;
     }
     let _guideCopyList = [];
-    function copyGuide(idx, btnEl) {
+    async function copyGuide(idx, btnEl) {
       const item = _guideCopyList[idx];
       if (item) {
-        copyText(item.copy, item.title);
-        if (btnEl) {
+        const ok = await copyText(item.copy, item.title);
+        if (ok && btnEl) {
           const orig = btnEl.innerHTML;
           btnEl.innerHTML = '✓ 已复制';
           btnEl.style.color = '#059669';
@@ -1997,9 +2031,9 @@ export function renderConsoleHtml(opts = {}) {
       inp.value = cur.join(', ');
       renderDshPermChips();
     }
-    function copyDshShareBundle() {
+    async function copyDshShareBundle() {
       if (!dshShareBundleText) return;
-      try { navigator.clipboard.writeText(dshShareBundleText); toast('已复制分享信息'); } catch (_) { askPrompt('请复制分享信息:', dshShareBundleText); }
+      await copyText(dshShareBundleText, '分享信息');
     }
     async function quickShareFreeKey() {
       if (!state.models || state.models.length === 0) await loadModels();

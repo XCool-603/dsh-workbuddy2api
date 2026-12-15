@@ -84,23 +84,25 @@ export function createGatewayRuntime(options = {}) {
     if (!options.skipInitialWelfare && !options.skipDiscovery) {
       creditWarmupTimer = setTimeout(() => {
         scheduler.syncAllCredits().catch(() => {});
-      }, 1500);
+      }, 300);
       if (creditWarmupTimer.unref) creditWarmupTimer.unref();
     }
 
     if (cfg.autoCheckin !== false && !options.skipInitialWelfare) {
       startupTimer = setTimeout(async () => {
-        const active = store.getActive();
-        if (active && !active.disabled) {
-          try {
-            log?.info?.(`[workbuddy2api] 启动自动化例行任务：开始执行当前账号 (${active.account.nickname}) 福利与猫猫旅行...`);
-            const welfareRes = await claimAllWelfare(active);
-            log?.info?.(`[workbuddy2api] 例行福利结果: ${welfareRes.summary}`);
-          } catch (e) {
-            log?.warn?.(`[workbuddy2api] 启动自动化例行任务警告: ${e.message}`);
+        try {
+          log?.info?.('[workbuddy2api] 启动每日全池福利与活动补偿兜底巡检...');
+          const res = await scheduler.runDailyWelfareCatchup();
+          if (res?.skipped) {
+            log?.info?.(`[workbuddy2api] 今日 (${res.date}) 已完成全池福利与补偿巡检`);
+          } else if (Array.isArray(res)) {
+            const gained = res.reduce((acc, item) => acc + Number(item.totalCreditsGained || 0), 0);
+            log?.info?.(`[workbuddy2api] 全池福利与补偿巡检完成: ${res.length} 个账号，累计获得 +${gained} 积分`);
           }
+        } catch (e) {
+          log?.warn?.(`[workbuddy2api] 启动自动化例行任务警告: ${e.message}`);
         }
-      }, 3000);
+      }, 2500);
       if (startupTimer.unref) startupTimer.unref();
     }
 

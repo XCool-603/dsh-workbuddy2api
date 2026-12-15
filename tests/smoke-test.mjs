@@ -29,7 +29,7 @@ import { normalizeReasoningEffort } from '../src/upstream/efforts.js';
 import { isVideoModel } from '../src/upstream/video.js';
 import { createWorkBuddyAdapter } from '../src/adapter/pi-ai-adapter.js';
 import { runTravelForAccount, getBuddyInfo, getTravelStatus } from '../src/upstream/travel.js';
-import { getYesterdayDateCST, reportActiveChat, getStreak } from '../src/upstream/growth.js';
+import { claimAllWelfare, claimCompensation, getYesterdayDateCST, reportActiveChat, getStreak } from '../src/upstream/growth.js';
 import {
   prepareOutboundPayload,
   repackToolResultBlocks,
@@ -958,7 +958,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.7.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.8.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1373,4 +1373,210 @@ try {
 }
 console.log('   ✓ 大请求体 gzip 压缩与 /v1/images/(generations|edits) 端到端测试全部通过');
 
-console.log('\n🎉 所有 27 项自动化全功能验证测试全部通过！');
+// 28. 测试 Go 对齐的「实测免费优先 > 快过期积分 > 闲置补偿」、活动补偿恢复与 DSH 适配器联动
+console.log('28. 测试实测免费优先、闲置补偿、活动补偿自动领取与 DSH 原生适配器联动...');
+const tmpHome9 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-parity-'));
+const cfg9 = new ConfigStore({ webPassword: 'admin-pw' }, { dshHome: tmpHome9 });
+const store9 = new AccountStore({ dshHome: tmpHome9, skipDiscovery: true });
+store9.upsert({
+  account: { uid: 'acc-free-9', nickname: 'free9' },
+  auth: { realm: 'global', accessToken: 'tok-f9', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+});
+store9.upsert({
+  account: { uid: 'acc-exp-9', nickname: 'exp9' },
+  auth: { realm: 'global', accessToken: 'tok-e9', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+});
+store9.upsert({
+  account: { uid: 'acc-idle-9', nickname: 'idle9' },
+  auth: { realm: 'global', accessToken: 'tok-i9', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+});
+const sched9 = new Scheduler(store9, { configStore: cfg9, statePath: false });
+const now9 = Date.now();
+sched9.updateAccountCredits('acc-free-9', 200, 0, 0);
+sched9.updateAccountCredits('acc-exp-9', 300, 50, now9 + 3600 * 1000);
+sched9.updateAccountCredits('acc-idle-9', 200, 0, 0);
+
+// 28a. acc-free-9 实测免费 (credit=0) 时，即便 acc-exp-9 有快过期积分，也应优先使用免费账号（不浪费快过期积分）
+sched9.noteModelCost('acc-free-9', 'deepseek-v4.1-flash', 0, 1000);
+sched9.noteModelCost('acc-exp-9', 'deepseek-v4.1-flash', 1.2, 1000);
+const pickTier0 = sched9.pickCandidates('global', { bareModel: 'deepseek-v4.1-flash' })[0];
+assert.strictEqual(pickTier0.account.uid, 'acc-free-9', '存在已实测免费账号时，必须先用免费账号而不消耗快过期账号');
+
+// 28b. 若调用收费模型 (无已知免费号)，必须先消耗快过期积分账号 acc-exp-9
+const pickPaid = sched9.pickCandidates('global', { bareModel: 'gpt-6.1-sol' })[0];
+assert.strictEqual(pickPaid.account.uid, 'acc-exp-9', '无已知免费号时，必须优先消耗快过期积分账号');
+
+// 28c. 闲置补偿 (idleWeight)：同余额无过期时，久未使用的账号应优先于刚用过的账号
+sched9.deductAccountCredits('acc-exp-9', 50); // 清空快过期余量，并将 acc-exp-9 余额降至 250
+sched9.updateAccountCredits('acc-exp-9', 200, 0, 0);
+sched9.lastUsedAt.set('acc-free-9', now9);
+sched9.lastUsedAt.set('acc-exp-9', now9);
+sched9.lastUsedAt.set('acc-idle-9', now9 - 10 * 3600 * 1000); // 闲置 10 小时 -> 满分闲置补偿
+const pickIdle = sched9.pickCandidates('global', { bareModel: 'gpt-6-astra' })[0];
+assert.strictEqual(pickIdle.account.uid, 'acc-idle-9', '同余额条件下久未使用的账号必须凭闲置补偿优先被调度');
+
+// 28d. 验证活动补偿 claimCompensation 支持双域且能在耗尽后恢复余额
+let compUrlHit = '';
+const mockCompFetch = async (url) => {
+  compUrlHit = String(url);
+  return new Response(JSON.stringify({ code: 0, data: { credit: 88 } }), { status: 200 });
+};
+const compGlobal = await claimCompensation({ account: { uid: 'acc-free-9' }, auth: { realm: 'global', accessToken: 't' } }, mockCompFetch);
+assert.strictEqual(compGlobal.ok, true);
+assert.strictEqual(compGlobal.credit, 88);
+assert.ok(compUrlHit.includes('/billing/meter/claim-compensation'), 'Global 域也应支持尝试领取活动补偿');
+
+// 28e. 验证 DSH 原生 pi-ai-adapter 支持 'auto' -> 'auto-free' 与 SSE usage.credit / quota 实测记账
+const ledger9 = new UsageLedger({ dshHome: tmpHome9 });
+const gw9 = new LoopbackGateway(
+  sched9,
+  {
+    async chatStream() { return { ok: true, bodyStream: new ReadableStream() }; },
+    classifyError: () => ErrKind.NONE,
+    async fetchModels() { return []; }
+  },
+  ledger9,
+  { configStore: cfg9, port: 0 }
+);
+const adapterClient9 = {
+  async chatStream(account, body) {
+    assert.ok(body.model !== 'auto' && body.model !== 'default-model', 'DSH adapter 对 auto 模型应路由到具体免费候选模型');
+    const enc = new TextEncoder();
+    return {
+      ok: true,
+      bodyStream: new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(enc.encode('data: {"id":"p1","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"credit":2.5,"quota":{"percent":100}}}\n\ndata: [DONE]\n\n'));
+          ctrl.close();
+        }
+      })
+    };
+  }
+};
+const pi9 = createWorkBuddyAdapter(gw9, () => [], { scheduler: sched9, client: adapterClient9, ledger: ledger9 });
+const events9 = [];
+for await (const ev of pi9.adapter.stream({ model: 'auto', messages: [{ role: 'user', content: 'hi' }], sessionId: 's-pi9' })) {
+  events9.push(ev);
+}
+assert.ok(events9.some((e) => e.type === 'text-delta' && e.text === 'hi'), 'pi-ai-adapter 应正确产出流式文本');
+assert.ok(ledger9.getStats().today.credit >= 2.5, 'pi-ai-adapter 必须把上游实测 credit 记入用量账本');
+assert.strictEqual(sched9.accountCredits.get('acc-idle-9').remain, 197.5, 'pi-ai-adapter 必须实时扣减本地缓存账号积分');
+assert.strictEqual(sched9.isCoolingDown('acc-idle-9', 'hy4free'), true, 'pi-ai-adapter 遇到 quota=100% 必须触发免费模型冷却');
+gw9.stop();
+fs.rmSync(tmpHome9, { recursive: true, force: true });
+console.log('   ✓ 实测免费优先、快过期梯队、闲置补偿、活动补偿与 DSH 原生适配器联动全部通过');
+
+// 29. 测试「白嫖防跨区漏出付费域」与「过期积分多包 FIFO / 长窗排序 / 幽灵过期剔除」
+console.log('29. 测试白嫖防跨区扣费漏出与多包快过期积分 FIFO 算法...');
+const tmpHome10 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-free-exp-'));
+const cfg10 = new ConfigStore({
+  freeModels: ['global:deepseek-v4.1-flash', 'cn:hy3'],
+  autoFreeEnabled: true
+}, { dshHome: tmpHome10 });
+const store10 = new AccountStore({ dshHome: tmpHome10, skipDiscovery: true });
+store10.upsert({
+  account: { uid: 'gl-10', nickname: 'gl10' },
+  auth: { realm: 'global', accessToken: 'tok-gl10', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+});
+store10.upsert({
+  account: { uid: 'cn-10', nickname: 'cn10' },
+  auth: { realm: 'cn', accessToken: 'tok-cn10', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+});
+const sched10 = new Scheduler(store10, { configStore: cfg10, statePath: false });
+const ledger10 = new UsageLedger({ dshHome: tmpHome10 });
+const now10 = Date.now();
+
+// 29a. 若 gl-10 对 deepseek-v4.1-flash 处于限流冷却，auto-free 不得把 global:deepseek-v4.1-flash 跨区打给 cn-10，而必须直接切换 cn:hy3
+sched10.cooldownFreeQuotaModel('gl-10', now10 + 3600 * 1000, 'deepseek-v4.1-flash', 'rate limit');
+const calls10 = [];
+const mockClient10 = {
+  async chatStream(account, reqBody) {
+    calls10.push(`${account.auth.realm}:${reqBody.model}`);
+    const enc = new TextEncoder();
+    return {
+      ok: true,
+      status: 200,
+      bodyStream: new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(enc.encode('data: {"id":"f1","choices":[{"delta":{"content":"safe-free"}}]}\n\ndata: [DONE]\n\n'));
+          ctrl.close();
+        }
+      })
+    };
+  },
+  classifyError: () => ErrKind.NONE,
+  async fetchModels() { return []; }
+};
+const gw10 = new LoopbackGateway(sched10, mockClient10, ledger10, { configStore: cfg10, port: 0 });
+const p10 = await gw10.start();
+const safeRes10 = await fetch(`http://127.0.0.1:${p10}/v1/chat/completions`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ model: 'auto-free', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+});
+assert.strictEqual(safeRes10.status, 200);
+assert.ok(!calls10.some((c) => c.includes('deepseek-v4.1-flash')), `global 免费模型不得跨区回退到 CN 付费号，实际调用: ${calls10}`);
+assert.ok(calls10.some((c) => c.startsWith('cn:') && c.includes('hy3')), `应直接切换至下一免费候选 cn:hy3，实际调用: ${calls10}`);
+
+// 29b. 裸模型 deepseek-v4.1-flash（国际免费/国内付费）：即便 CN 有快过期积分，也应优先挑免费域 Global
+sched10.clearAllCooldowns();
+sched10.updateAccountCredits('cn-10', 500, 100, now10 + 3600 * 1000);
+sched10.updateAccountCredits('gl-10', 500, 0, 0);
+const freeRealms10 = gw10.getFreeRealmsForModel('deepseek-v4.1-flash');
+assert.deepStrictEqual(freeRealms10, ['global'], 'deepseek-v4.1-flash 仅应识别 global 为免费域');
+const pickedBare10 = sched10.pickCandidates(null, { bareModel: 'deepseek-v4.1-flash', freeRealms: freeRealms10 })[0];
+assert.strictEqual(pickedBare10.account.uid, 'gl-10', '裸模型调用时应优先走目录免费域 gl-10，绝不烧 CN 快过期积分');
+
+// 29c. 快过期积分 FIFO 多包递推 + >100h 梯队排序（120h vs 160h）+ 已过期幽灵包过滤
+const exp5d = now10 + 120 * 3600 * 1000;
+const exp65d = now10 + 156 * 3600 * 1000;
+const exp2h = now10 + 2 * 3600 * 1000;
+sched10.updateAccountCredits('gl-10', 300, 120, exp2h, [
+  { remain: 20, expireAtMs: exp2h },
+  { remain: 100, expireAtMs: exp5d }
+]);
+sched10.updateAccountCredits('cn-10', 300, 200, exp65d, [
+  { remain: 200, expireAtMs: exp65d }
+]);
+sched10.deductAccountCredits('gl-10', 20); // 扣完 2h 包后应立即递推到 exp5d (120h)
+const glCred10 = sched10.accountCredits.get('gl-10');
+assert.strictEqual(glCred10.expiringRemain, 100, 'FIFO 扣完第一包后应剩第二包 100');
+assert.strictEqual(glCred10.earliestExpireAt, exp5d, 'earliestExpireAt 应立即递推至下一最早到期包');
+const pickedPaid10 = sched10.pickCandidates(null, { bareModel: 'gpt-6.1-sol' })[0];
+assert.strictEqual(pickedPaid10.account.uid, 'gl-10', '120h 过期账号必须严格优先于 156h 过期账号（修复 100h 截断）');
+
+// 29d. fetchBalance 不得把已过期（< now - 60s）幽灵套餐当作最紧急过期积分
+const realClient10 = new UpstreamClient({ configStore: cfg10 });
+const fmtCST = (ms) => new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+const ghostOrigFetch = globalThis.fetch;
+globalThis.fetch = async () =>
+  new Response(
+    JSON.stringify({
+      code: 0,
+      data: {
+        Response: {
+          Data: {
+            Accounts: [
+              { PackageName: '已过期幽灵包', Status: 1, CycleCapacitySize: 100, CycleCapacityRemain: 50, CycleEndTime: fmtCST(now10 - 2 * 3600 * 1000) },
+              { PackageName: '有效即将过期包', Status: 1, CycleCapacitySize: 100, CycleCapacityRemain: 30, CycleEndTime: fmtCST(now10 + 10 * 3600 * 1000) }
+            ]
+          }
+        }
+      }
+    }),
+    { status: 200 }
+  );
+try {
+  const bal10 = await realClient10.fetchBalance({ account: { uid: 'u-b' }, auth: { realm: 'cn', accessToken: 't' } });
+  assert.strictEqual(bal10.remain, 30, '已过期幽灵包不得计入可用余量');
+  assert.strictEqual(bal10.expiringRemain, 30, '仅未过期包计入快过期余量');
+  assert.ok(bal10.earliestExpireAt > now10, 'earliestExpireAt 不得指向过去时间');
+} finally {
+  globalThis.fetch = ghostOrigFetch;
+}
+
+gw10.stop();
+fs.rmSync(tmpHome10, { recursive: true, force: true });
+console.log('   ✓ 白嫖防跨区漏出与过期积分 FIFO / 长窗排序 / 幽灵包过滤测试全部通过');
+
+console.log('\n🎉 所有 29 项自动化全功能验证测试全部通过！');

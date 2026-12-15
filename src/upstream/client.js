@@ -44,10 +44,11 @@ function formatCSTDateTime(ms) {
 }
 
 function parseCSTDateMs(str) {
-  const s = String(str || '').trim();
+  const s = String(str || '').trim().replace(/\//g, '-');
   if (!s) return NaN;
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(s)) {
-    return Date.parse(`${s.replace(' ', 'T')}+08:00`);
+  const normalized = s.replace(/\.\d+$/, '');
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(normalized)) {
+    return Date.parse(`${normalized.replace(' ', 'T')}+08:00`);
   }
   return Date.parse(s);
 }
@@ -385,7 +386,10 @@ export class UpstreamClient {
           pUsed = a.CapacityUsed ?? Math.max(0, pSize - pRemain);
         }
 
-        const isEnded = a.Status === 3;
+        const expireStr = a.CycleEndTime || a.ExpiredTime || '';
+        const expMs = expireStr ? parseCSTDateMs(expireStr) : NaN;
+        const alreadyExpired = !Number.isNaN(expMs) && expMs <= nowMs - 60 * 1000;
+        const isEnded = a.Status === 3 || alreadyExpired;
         if (!isEnded) {
           remain += pRemain;
         }
@@ -404,10 +408,8 @@ export class UpstreamClient {
           }
         }
 
-        const expireStr = a.CycleEndTime || a.ExpiredTime || '';
-        if (!isEnded && expireStr && pRemain > 0) {
-          const expMs = parseCSTDateMs(expireStr);
-          if (!Number.isNaN(expMs) && expMs <= nowMs + soonWindowMs) {
+        if (!isEnded && !Number.isNaN(expMs) && pRemain > 0) {
+          if (expMs <= nowMs + soonWindowMs) {
             expiringRemain += pRemain;
             if (!earliestExpireAt || expMs < earliestExpireAt) {
               earliestExpireAt = expMs;
@@ -422,7 +424,8 @@ export class UpstreamClient {
             remain: pRemain,
             used: pUsed,
             size: pSize,
-            expireTime: expireStr
+            expireTime: expireStr,
+            expireAtMs: !Number.isNaN(expMs) ? expMs : 0
           });
         }
       }
@@ -432,27 +435,31 @@ export class UpstreamClient {
         const pr = p.remain || 0;
         const pu = p.used || 0;
         const expireStr = p.expireTime || p.expiresAt || '';
-        remain += pr;
-        used += pu;
-        total += pr + pu;
-        bonusRemain += pr;
-        if (pr > 0) activePackCount++;
-        if (expireStr && pr > 0) {
-          const expMs = parseCSTDateMs(expireStr);
-          if (!Number.isNaN(expMs) && expMs <= nowMs + soonWindowMs) {
+        const expMs = expireStr ? parseCSTDateMs(expireStr) : NaN;
+        const alreadyExpired = !Number.isNaN(expMs) && expMs <= nowMs - 60 * 1000;
+        if (!alreadyExpired) {
+          remain += pr;
+          bonusRemain += pr;
+          if (pr > 0) activePackCount++;
+          if (!Number.isNaN(expMs) && pr > 0 && expMs <= nowMs + soonWindowMs) {
             expiringRemain += pr;
             if (!earliestExpireAt || expMs < earliestExpireAt) {
               earliestExpireAt = expMs;
             }
           }
         }
-        packages.push({
-          name: p.packageName || p.name || '积分包',
-          remain: pr,
-          used: pu,
-          size: pr + pu,
-          expireTime: expireStr
-        });
+        used += pu;
+        total += pr + pu;
+        if (!alreadyExpired) {
+          packages.push({
+            name: p.packageName || p.name || '积分包',
+            remain: pr,
+            used: pu,
+            size: pr + pu,
+            expireTime: expireStr,
+            expireAtMs: !Number.isNaN(expMs) ? expMs : 0
+          });
+        }
       }
     } else {
       remain = raw.totalRemain ?? raw.remain ?? raw.points ?? 0;

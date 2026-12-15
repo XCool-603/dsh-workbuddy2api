@@ -37,7 +37,7 @@ function buildHeaders(base, account) {
     'Origin': base,
     'Referer': `${base}/`,
     'X-Requested-With': 'XMLHttpRequest',
-    'User-Agent': 'WorkBuddy/1.2.34 WorkBuddy/1.2.34 CLI/1.2.34'
+    'User-Agent': 'WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0'
   };
 
   if (account.auth?.accessToken) {
@@ -136,54 +136,48 @@ export async function reportActiveChat(account, burst = 5, fetchFn = fetch) {
   }
 }
 
-/**
- * 领取新手礼包 (每号一次)
- */
-export async function claimGift(account, fetchFn = fetch) {
-  if (account.auth?.realm === 'global') return { ok: true, status: 'skipped_global' };
+async function claimBillingCredit(account, apiPath, label, fetchFn = fetch) {
   const base = getBillingBase(account);
-  const url = `${base}${CLAIM_GIFT_PATH}`;
+  const paths = [apiPath, apiPath.startsWith('/v2/') ? apiPath.slice(3) : `/v2${apiPath}`];
 
   try {
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: buildHeaders(base, account),
-      body: JSON.stringify({})
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok && (data.code === 0 || data.code === 200)) {
-      const credit = data.data?.credit || 0;
-      return { ok: true, credit, message: `新手礼包领取成功，获得 +${credit} 积分！` };
+    let lastData = {};
+    let lastStatus = 0;
+    for (let i = 0; i < paths.length; i++) {
+      const res = await fetchFn(`${base}${paths[i]}`, {
+        method: 'POST',
+        headers: buildHeaders(base, account),
+        body: JSON.stringify({})
+      });
+      lastStatus = res.status;
+      if (res.status === 404 && i < paths.length - 1) {
+        continue;
+      }
+      lastData = await res.json().catch(() => ({}));
+      if (res.ok && (lastData.code === 0 || lastData.code === 200)) {
+        const credit = Number(lastData.data?.credit || 0);
+        return { ok: true, credit, message: `${label}领取成功，获得 +${credit} 积分！` };
+      }
+      break;
     }
-    return { ok: false, message: data.msg || '新手礼包已领或无可领' };
+    return { ok: false, message: lastData.msg || `${label}已领或当前无可领${lastStatus ? ` (${lastStatus})` : ''}` };
   } catch (err) {
     return { ok: false, message: err.message };
   }
 }
 
 /**
+ * 领取新手礼包 (每号一次)
+ */
+export async function claimGift(account, fetchFn = fetch) {
+  return claimBillingCredit(account, CLAIM_GIFT_PATH, '新手礼包', fetchFn);
+}
+
+/**
  * 领取活动补偿
  */
 export async function claimCompensation(account, fetchFn = fetch) {
-  if (account.auth?.realm === 'global') return { ok: true, status: 'skipped_global' };
-  const base = getBillingBase(account);
-  const url = `${base}${CLAIM_COMPENSATION_PATH}`;
-
-  try {
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: buildHeaders(base, account),
-      body: JSON.stringify({})
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok && (data.code === 0 || data.code === 200)) {
-      const credit = data.data?.credit || 0;
-      return { ok: true, credit, message: `活动补偿领取成功，获得 +${credit} 积分！` };
-    }
-    return { ok: false, message: data.msg || '活动补偿已领或当前无补偿' };
-  } catch (err) {
-    return { ok: false, message: err.message };
-  }
+  return claimBillingCredit(account, CLAIM_COMPENSATION_PATH, '活动补偿', fetchFn);
 }
 
 /**
@@ -350,13 +344,21 @@ export async function claimAllWelfare(account, fetchFn = fetch) {
   const checkinRes = await performCheckin(account, fetchFn);
   log.push({ step: 'checkin', ...checkinRes });
 
-  // 针对国际版账号，签到/试用已完毕
+  // 针对国际版账号，补充尝试新手礼包与活动补偿领取后返回
   if (account.auth?.realm === 'global') {
+    const giftRes = await claimGift(account, fetchFn);
+    if (giftRes.ok && giftRes.credit) totalCreditsGained += giftRes.credit;
+    log.push({ step: 'claim_gift', ...giftRes });
+    const compRes = await claimCompensation(account, fetchFn);
+    if (compRes.ok && compRes.credit) totalCreditsGained += compRes.credit;
+    log.push({ step: 'claim_compensation', ...compRes });
     return {
       realm: 'global',
       totalCreditsGained,
       log,
-      summary: checkinRes.message || '国际版试用福利处理完毕'
+      summary: totalCreditsGained > 0
+        ? `国际版试用/补偿已处理，累计 +${totalCreditsGained} 积分`
+        : (checkinRes.message || '国际版试用福利处理完毕')
     };
   }
 

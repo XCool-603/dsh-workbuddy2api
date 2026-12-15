@@ -5,7 +5,7 @@
 export function renderSidebarHtml(opts = {}) {
   const port = opts.port || 7863;
   const mode = opts.mode || 'embedded';
-  const version = opts.version || '1.3.7';
+  const version = opts.version || '1.3.8';
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -249,7 +249,7 @@ export function renderSidebarHtml(opts = {}) {
   </div>
 
   <div class="sidebar-footer">
-    <span>⚡ WorkBuddy 2API · 高并发调度网关</span>
+    <span>🤖 WorkBuddy 2API · 高并发调度网关</span>
     <a href="#" style="color:var(--blue);text-decoration:none" onclick="runCmd('workbuddy2api.restartGateway');return false;">↻ 重启网关</a>
   </div>
 
@@ -357,7 +357,7 @@ export function renderSidebarHtml(opts = {}) {
       loadData(true);
     }
 
-    function copyCfg(kind, btnEl) {
+    async function copyCfg(kind, btnEl) {
       let text = '';
       let label = '';
       if (kind === 'openai') {
@@ -370,7 +370,24 @@ export function renderSidebarHtml(opts = {}) {
         text = 'http://127.0.0.1:' + PORT + '/v1/responses';
         label = 'Codex Responses URL';
       }
-      window.__wb2aCopyText?.(text, label);
+      if (typeof window.__wb2aCopyText === 'function') {
+        window.__wb2aCopyText(text, label);
+      } else {
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          try { await navigator.clipboard.writeText(text); copied = true; } catch (_) {}
+        }
+        if (!copied) {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          try { ta.select(); document.execCommand('copy'); } catch (_) {}
+          document.body.removeChild(ta);
+        }
+      }
       if (btnEl) {
         const orig = btnEl.innerHTML;
         btnEl.innerHTML = '✓ 已复制';

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ErrKind } from '../constants.js';
 import { runTravelForAccount } from '../upstream/travel.js';
-import { claimAllWelfare } from '../upstream/growth.js';
+import { claimAllWelfare, claimGift, claimCompensation } from '../upstream/growth.js';
 import { performCheckin } from '../upstream/checkin.js';
 import { runAllGrowthTasks, runNightCatTask, isCSTNightWindow } from '../upstream/tasks.js';
 import { runSchoolActivity } from '../upstream/school.js';
@@ -22,6 +22,12 @@ const MODEL_BLOCK_BASE_MS = 6 * 3600 * 1000;
 const MODEL_BLOCK_MAX_MS = 24 * 3600 * 1000;
 const CONSECUTIVE_FAIL_THRESHOLD = 5;
 const DEGRADE_COOLDOWN_MS = 300 * 1000;
+const MODEL_COST_TTL_MS = 24 * 3600 * 1000;
+const MIN_PICK_GAP_MS = 100;
+const DEFAULT_COST_EXPLORE_MS = 30 * 60 * 1000;
+const DEFAULT_IDLE_WEIGHT_PER_HOUR = 0.5;
+const DEFAULT_IDLE_WEIGHT_MAX = 5.0;
+const COMP_RECOVERY_COOLDOWN_MS = 30 * 60 * 1000;
 
 function stripModelRealm(model = '') {
   return String(model).replace(/^(cn|global|solo|trae):/i, '');
@@ -96,7 +102,14 @@ export class Scheduler {
     this.routeModelBreakers = new Map(); // fullOrBareModel -> cooldownUntil (多模型路由级别熔断)
     this.inFlight = new Map();        // uid -> current concurrent count
     this.inFlightRequests = new Map();// reqId -> { id, uid, nickname, realm, model, rate, mode, startedAt }
-    this.accountCredits = new Map();  // uid -> { remain, expiringRemain, updatedAt }
+    this.accountCredits = new Map();  // uid -> { remain, expiringRemain, earliestExpireAt, updatedAt }
+    this.modelCosts = new Map();      // `${uid}::${bareModel}` -> { costPer1k, observedAt }
+    this.exploreLast = new Map();     // `${realm}::${bareModel}` -> ts
+    this.lastUsedAt = new Map();      // uid -> ts (闲置补偿与防并发撞号)
+    this.usedSeq = new Map();         // uid -> monotonic seq
+    this._pickSeq = 0;
+    this._compRecoveryAt = new Map(); // uid -> last compensation attempt ts
+    this._welfareCatchupDate = '';
     this.stickyMap = new Map();       // `${sessionKey}::${bareModel}` -> { uid, expiresAt }
     this.accountStats = new Map();    // uid -> { successCount, failCount, lastSuccessAt, lastErrorAt, lastErrorMsg, lastModel }
     this.consecutiveFails = new Map(); // uid -> consecutive transient failure count
@@ -112,6 +125,7 @@ export class Scheduler {
       : (options.statePath || (dshHome ? path.join(dshHome, '.workbuddy2api-state.json') : ''));
     this._stateSaveTimer = null;
     this._loadState();
+    this._hydrateCreditsFromStore();
 
     this.autoTimer = null;
     this.scheduleTimer = null;
@@ -142,9 +156,104 @@ export class Scheduler {
           if (v && typeof v === 'object') this.accountCredits.set(k, v);
         }
       }
+      if (raw.modelCosts && typeof raw.modelCosts === 'object') {
+        for (const [k, v] of Object.entries(raw.modelCosts)) {
+          if (v && typeof v === 'object' && now - Number(v.observedAt || 0) <= MODEL_COST_TTL_MS) {
+            this.modelCosts.set(k, v);
+          }
+        }
+      }
+      if (typeof raw.welfareCatchupDate === 'string') {
+        this._welfareCatchupDate = raw.welfareCatchupDate;
+      }
     } catch (err) {
       console.warn('[scheduler] 读取持久化运行状态异常:', err.message);
     }
+  }
+
+  _hydrateCreditsFromStore() {
+    if (!this.store?.getAll) return;
+    for (const acc of this.store.getAll()) {
+      const uid = acc?.account?.uid;
+      if (!uid || this.accountCredits.has(uid)) continue;
+      if (acc.balance && typeof acc.balance.remain === 'number') {
+        const soonHrs = Number(this.configStore?.get?.('expiringSoonHours') || 168);
+        const buckets = this._extractExpiringBuckets(acc.balance.packages, soonHrs);
+        this.updateAccountCredits(
+          uid,
+          acc.balance.remain,
+          acc.balance.expiringRemain || 0,
+          acc.balance.earliestExpireAt || 0,
+          buckets
+        );
+      }
+    }
+  }
+
+  noteModelCost(uid, model, credit, totalTokens = 0) {
+    const bare = stripModelRealm(model);
+    const numCredit = Number(credit);
+    if (!uid || !bare || !Number.isFinite(numCredit) || numCredit < 0) return;
+    const tok = Math.max(0, Number(totalTokens || 0));
+    const costPer1k = numCredit <= 0 ? 0 : (tok > 0 ? numCredit / (tok / 1000) : numCredit);
+    this.modelCosts.set(`${uid}::${bare}`, {
+      costPer1k,
+      observedAt: Date.now()
+    });
+    this._scheduleSaveState();
+  }
+
+  getModelCostTier(uid, bareModel, now = Date.now()) {
+    const bare = stripModelRealm(bareModel);
+    if (!uid || !bare) return { tier: 1, costPer1k: 0 };
+    const k = `${uid}::${bare}`;
+    const mc = this.modelCosts.get(k);
+    if (!mc) return { tier: 1, costPer1k: 0 };
+    if (now - Number(mc.observedAt || 0) > MODEL_COST_TTL_MS) {
+      this.modelCosts.delete(k);
+      return { tier: 1, costPer1k: 0 };
+    }
+    if (Number(mc.costPer1k || 0) <= 0) {
+      return { tier: 0, costPer1k: 0 };
+    }
+    return { tier: 2, costPer1k: Number(mc.costPer1k) };
+  }
+
+  hasMoreUrgentExpiring(uid, bareModel = '', targetRealm = null) {
+    if (!uid) return false;
+    const now = Date.now();
+    const bare = stripModelRealm(bareModel);
+    const accounts = this.store.getAll().filter((a) => !this.isAccountUnavailable(a));
+    if (bare) {
+      for (const acc of accounts) {
+        const u = acc.account.uid;
+        const realm = acc.auth?.realm === 'global' ? 'global' : 'cn';
+        if (targetRealm && targetRealm !== realm) continue;
+        if (this.isCoolingDown(u, bare)) continue;
+        if (this.getInFlight(u) >= this.getLimitForAccount(acc)) continue;
+        if (this.getModelCostTier(u, bare, now).tier === 0) {
+          return false; // 存在已知实测免费账号，不抢占消耗快过期积分
+        }
+      }
+    }
+    let minExpireAt = 0;
+    const expList = [];
+    for (const acc of accounts) {
+      const u = acc.account.uid;
+      const realm = acc.auth?.realm === 'global' ? 'global' : 'cn';
+      if (targetRealm && targetRealm !== realm) continue;
+      if (this.isCoolingDown(u, bare) || this.getInFlight(u) >= this.getLimitForAccount(acc)) continue;
+      const c = this._getActiveCreditInfo(u, now);
+      if (c && c.remain > 0 && c.expiringRemain > 0) {
+        expList.push({ uid: u, expAt: Number(c.earliestExpireAt || 0) });
+        if (c.earliestExpireAt > 0 && (!minExpireAt || c.earliestExpireAt < minExpireAt)) {
+          minExpireAt = c.earliestExpireAt;
+        }
+      }
+    }
+    if (expList.length === 0) return false;
+    const cutoff = minExpireAt > 0 ? minExpireAt + 3600 * 1000 : 0;
+    return !expList.some((item) => item.uid === uid && (!cutoff || (item.expAt > 0 && item.expAt <= cutoff)));
   }
 
   flushState() {
@@ -167,12 +276,20 @@ export class Scheduler {
       for (const [k, v] of this.accountCredits.entries()) {
         accountCredits[k] = v;
       }
+      const modelCosts = {};
+      for (const [k, v] of this.modelCosts.entries()) {
+        if (v && now - Number(v.observedAt || 0) <= MODEL_COST_TTL_MS) {
+          modelCosts[k] = v;
+        }
+      }
       const payload = {
         savedAt: now,
         degradeUntil: this.degradeGate.active(now) ? this.degradeGate.until : 0,
         circuitBreakers,
         modelBreakers,
-        accountCredits
+        accountCredits,
+        modelCosts,
+        welfareCatchupDate: this._welfareCatchupDate
       };
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
       const tmpPath = `${this.statePath}.tmp`;
@@ -193,16 +310,57 @@ export class Scheduler {
     if (this._stateSaveTimer.unref) this._stateSaveTimer.unref();
   }
 
-  updateAccountCredits(uid, remain = 0, expiringRemain = 0, earliestExpireAt = 0) {
+  _extractExpiringBuckets(packages = [], soonHours = 168, now = Date.now()) {
+    if (!Array.isArray(packages) || packages.length === 0) return null;
+    const cutoff = now + (soonHours > 0 ? soonHours : 168) * 3600 * 1000;
+    const buckets = [];
+    for (const p of packages) {
+      const r = Number(p?.remain || 0);
+      const expMs = Number(p?.expireAtMs || 0);
+      if (r > 0 && expMs > now - 60000 && expMs <= cutoff) {
+        buckets.push({ remain: r, expireAtMs: expMs });
+      }
+    }
+    if (buckets.length === 0) return null;
+    buckets.sort((a, b) => a.expireAtMs - b.expireAtMs);
+    return buckets;
+  }
+
+  _getActiveCreditInfo(uid, now = Date.now()) {
+    const cur = this.accountCredits.get(uid);
+    if (!cur) return null;
+    if (Array.isArray(cur.expiringBuckets) && cur.expiringBuckets.length > 0) {
+      const alive = cur.expiringBuckets.filter((b) => b.remain > 0 && b.expireAtMs > now);
+      if (alive.length !== cur.expiringBuckets.length) {
+        const expRemain = alive.reduce((s, b) => s + b.remain, 0);
+        cur.expiringBuckets = alive;
+        cur.expiringRemain = Math.round(Math.min(cur.remain, expRemain) * 100) / 100;
+        cur.earliestExpireAt = cur.expiringRemain > 0 && alive[0] ? alive[0].expireAtMs : 0;
+      }
+    } else if (cur.earliestExpireAt > 0 && cur.earliestExpireAt <= now) {
+      cur.expiringRemain = 0;
+      cur.earliestExpireAt = 0;
+    }
+    return cur;
+  }
+
+  updateAccountCredits(uid, remain = 0, expiringRemain = 0, earliestExpireAt = 0, expiringBuckets = null) {
     if (!uid) return;
     const rem = Math.max(0, Number(remain || 0));
     const exp = Math.max(0, Math.min(rem, Number(expiringRemain || 0)));
-    this.accountCredits.set(uid, {
+    const entry = {
       remain: rem,
       expiringRemain: exp,
       earliestExpireAt: exp > 0 ? Number(earliestExpireAt || 0) : 0,
       updatedAt: Date.now()
-    });
+    };
+    if (Array.isArray(expiringBuckets) && expiringBuckets.length > 0 && exp > 0) {
+      entry.expiringBuckets = expiringBuckets
+        .filter((b) => Number(b.remain) > 0 && Number(b.expireAtMs) > 0)
+        .map((b) => ({ remain: Number(b.remain), expireAtMs: Number(b.expireAtMs) }))
+        .sort((a, b) => a.expireAtMs - b.expireAtMs);
+    }
+    this.accountCredits.set(uid, entry);
     this._scheduleSaveState();
   }
 
@@ -210,14 +368,45 @@ export class Scheduler {
     if (!uid || !(credit > 0)) return;
     const cur = this.accountCredits.get(uid);
     if (!cur) return;
-    const nextRemain = Math.max(0, Number(cur.remain || 0) - Number(credit));
-    const nextExpiring = Math.max(0, Math.min(nextRemain, Number(cur.expiringRemain || 0) - Number(credit)));
-    this.accountCredits.set(uid, {
+    const deductAmt = Number(credit);
+    const nextRemain = Math.max(0, Number(cur.remain || 0) - deductAmt);
+    let nextExpiring = Math.max(0, Math.min(nextRemain, Number(cur.expiringRemain || 0) - deductAmt));
+    let nextEarliest = nextExpiring > 0 ? Number(cur.earliestExpireAt || 0) : 0;
+    let nextBuckets = cur.expiringBuckets;
+
+    if (Array.isArray(cur.expiringBuckets) && cur.expiringBuckets.length > 0) {
+      let left = deductAmt;
+      const remainingBuckets = [];
+      for (const b of cur.expiringBuckets) {
+        const bRem = Number(b.remain || 0);
+        if (bRem <= 0) continue;
+        if (left > 0) {
+          const take = Math.min(bRem, left);
+          left -= take;
+          const after = Math.round((bRem - take) * 100) / 100;
+          if (after > 0) {
+            remainingBuckets.push({ remain: after, expireAtMs: Number(b.expireAtMs || 0) });
+          }
+        } else {
+          remainingBuckets.push({ remain: bRem, expireAtMs: Number(b.expireAtMs || 0) });
+        }
+      }
+      nextBuckets = remainingBuckets;
+      nextExpiring = Math.min(
+        nextRemain,
+        remainingBuckets.reduce((sum, b) => sum + b.remain, 0)
+      );
+      nextEarliest = nextExpiring > 0 && remainingBuckets[0] ? remainingBuckets[0].expireAtMs : 0;
+    }
+
+    const updated = {
       remain: Math.round(nextRemain * 100) / 100,
       expiringRemain: Math.round(nextExpiring * 100) / 100,
-      earliestExpireAt: nextExpiring > 0 ? Number(cur.earliestExpireAt || 0) : 0,
+      earliestExpireAt: nextEarliest,
       updatedAt: Date.now()
-    });
+    };
+    if (Array.isArray(nextBuckets)) updated.expiringBuckets = nextBuckets;
+    this.accountCredits.set(uid, updated);
     this._scheduleSaveState();
   }
 
@@ -310,6 +499,9 @@ export class Scheduler {
       return false;
     }
     this.inFlight.set(uid, current + 1);
+    this.lastUsedAt.set(uid, Date.now());
+    this._pickSeq += 1;
+    this.usedSeq.set(uid, this._pickSeq);
     return true;
   }
 
@@ -537,6 +729,7 @@ export class Scheduler {
         break;
       case ErrKind.HARD_CREDIT:
         cooldownMs = 1800000;
+        this._scheduleCreditCompensationRecovery(acc);
         break;
       case ErrKind.SESSION_DEAD:
         cooldownMs = 7200000;
@@ -795,29 +988,54 @@ export class Scheduler {
    * 选出当前最佳可用账号候选序列（跳过手动/自动停用账号，融合 Sticky 亲和性、熔断状态与并发度）
    */
   pickCandidates(targetRealm = null, options = {}) {
-    const accounts = this.store.getAll().filter((a) => !this.isAccountUnavailable(a));
+    let accounts = this.store.getAll().filter((a) => !this.isAccountUnavailable(a));
+    if (options.strictRealm && targetRealm) {
+      accounts = accounts.filter((a) => (a.auth?.realm === 'global' ? 'global' : 'cn') === targetRealm);
+    }
     if (accounts.length === 0) return [];
 
     const now = Date.now();
     const bareModel = stripModelRealm(options.bareModel || '');
-    const stickyUid = this._getStickyUid(options.sessionKey, bareModel);
+    let stickyUid = this._getStickyUid(options.sessionKey, bareModel);
     const isFree = Boolean(options.isFree);
+    const freeRealmsSet = options.freeRealms instanceof Set
+      ? options.freeRealms
+      : Array.isArray(options.freeRealms)
+        ? new Set(options.freeRealms)
+        : null;
+    const cfg = this.configStore ? this.configStore.getAll() : {};
+    const idlePerHour = Number(cfg.idleWeightPerHour ?? DEFAULT_IDLE_WEIGHT_PER_HOUR);
+    const idleMax = Number(cfg.idleWeightMax ?? DEFAULT_IDLE_WEIGHT_MAX);
+    const exploreInterval = Number(cfg.costExploreIntervalMs ?? DEFAULT_COST_EXPLORE_MS);
 
     let maxRemain = 0;
+    let bestTier = 2;
+    let hasTier1 = false;
+    let hasHealthyCatalogFreeRealm = false;
     let hasUrgentExpiring = false;
     let minExpireAt = 0;
+
     for (const acc of accounts) {
       const uid = acc.account.uid;
       const realm = acc.auth?.realm === 'global' ? 'global' : 'cn';
-      const c = this.accountCredits.get(uid);
+      const c = this._getActiveCreditInfo(uid, now);
       if (c && c.remain > maxRemain) maxRemain = c.remain;
 
-      if (!isFree && (!targetRealm || targetRealm === realm) && c && c.remain > 0 && c.expiringRemain > 0) {
-        const cb = this.circuitBreakers.get(uid);
-        const mb = bareModel ? this.modelBreakers.get(`${uid}::${bareModel}`) : null;
-        const cooling = (cb && now < cb.cooldownUntil) || (mb && now < mb.cooldownUntil);
-        const full = (this.inFlight.get(uid) || 0) >= this.getLimitForAccount(acc);
-        if (!cooling && !full) {
+      const cb = this.circuitBreakers.get(uid);
+      const mb = bareModel ? this.modelBreakers.get(`${uid}::${bareModel}`) : null;
+      const cooling = (cb && now < cb.cooldownUntil) || (mb && now < mb.cooldownUntil);
+      const full = (this.inFlight.get(uid) || 0) >= this.getLimitForAccount(acc);
+
+      if (!cooling && !full && (!targetRealm || targetRealm === realm)) {
+        if (freeRealmsSet && freeRealmsSet.has(realm)) {
+          hasHealthyCatalogFreeRealm = true;
+        }
+        if (bareModel) {
+          const { tier } = this.getModelCostTier(uid, bareModel, now);
+          if (tier < bestTier) bestTier = tier;
+          if (tier === 1) hasTier1 = true;
+        }
+        if (c && c.remain > 0 && c.expiringRemain > 0) {
           hasUrgentExpiring = true;
           const expAt = Number(c.earliestExpireAt || 0);
           if (expAt > 0 && (!minExpireAt || expAt < minExpireAt)) {
@@ -825,6 +1043,28 @@ export class Scheduler {
           }
         }
       }
+    }
+
+    // 原版 Go 条件探索（首次发现 Tier 0 后开始计时，满 30 分钟探索 1 次未知 Tier 1 账号以发现新限免号）
+    let exploreTier1 = false;
+    if (exploreInterval > 0 && !isFree && !hasHealthyCatalogFreeRealm && bareModel && bestTier === 0 && hasTier1) {
+      const expKey = `${targetRealm || ''}::${bareModel}`;
+      const lastExp = this.exploreLast.get(expKey) || 0;
+      if (!lastExp) {
+        this.exploreLast.set(expKey, now);
+      } else if (now - lastExp >= exploreInterval) {
+        this.exploreLast.set(expKey, now);
+        exploreTier1 = true;
+      }
+    }
+
+    // 仅在无已知实测/目录免费账号（bestTier > 0 且无免费域）或未指定模型时，才优先消耗快过期积分；
+    // 免费路由模型（isFree=true）也不抢占快过期账号
+    const useExpiringPriority = !isFree && !hasHealthyCatalogFreeRealm && hasUrgentExpiring && (bestTier > 0 || !bareModel);
+    if (stickyUid && useExpiringPriority && !this.hasMoreUrgentExpiring(stickyUid, '', targetRealm)) {
+      // keep sticky if it belongs to the urgent expiring cohort
+    } else if (stickyUid && useExpiringPriority) {
+      stickyUid = null;
     }
 
     const EXPIRING_COHORT_MS = 3600 * 1000;
@@ -864,11 +1104,27 @@ export class Scheduler {
         penalty += 100000;
       }
 
-      // 6. 快过期积分绝对优先调度（非免费模型且目标域匹配时压倒一切常规权重与粘性）
-      const creditInfo = this.accountCredits.get(uid);
+      // 6. 实测免费与目录免费分层（Tier 0 已实测免费 / 目录免费域绝对优先，避免在免费模型上烧付费积分）
+      const { tier, costPer1k } = bareModel
+        ? this.getModelCostTier(uid, bareModel, now)
+        : { tier: 1, costPer1k: 0 };
+      if (bareModel) {
+        if (exploreTier1 && tier === 1) {
+          penalty -= 250000;
+        } else if (tier === 0) {
+          penalty -= 200000;
+        } else if (tier === 1 && freeRealmsSet && freeRealmsSet.has(realm)) {
+          penalty -= 150000;
+        } else if (tier === 2) {
+          penalty += 120000 + Math.min(50000, costPer1k * 100);
+        }
+      }
+
+      // 7. 快过期积分绝对优先调度（仅在非免费/非 Tier0 时压倒常规余额与粘性）
+      const creditInfo = this._getActiveCreditInfo(uid, now);
       const hasExpiring = Boolean(creditInfo && creditInfo.remain > 0 && creditInfo.expiringRemain > 0);
       let inUrgentCohort = false;
-      if (!isFree && hasExpiring && (!targetRealm || targetRealm === realm)) {
+      if (useExpiringPriority && hasExpiring && (!targetRealm || targetRealm === realm)) {
         penalty -= 50000;
         const expAt = Number(creditInfo.earliestExpireAt || 0);
         if (minExpireAt > 0) {
@@ -877,7 +1133,7 @@ export class Scheduler {
             inUrgentCohort = true;
           } else if (expAt > 0) {
             const diffHours = Math.max(0, (expAt - minExpireAt) / 3600000);
-            penalty -= Math.max(0, 10000 - diffHours * 100);
+            penalty -= Math.max(0, 15000 - diffHours * 25);
           }
         } else {
           inUrgentCohort = true;
@@ -886,25 +1142,45 @@ export class Scheduler {
         penalty -= expRatio * 500;
       }
 
-      // 7. Sticky 会话亲和奖励：当存在可用快过期积分账号时，仅奖励本身属于最紧急梯队的粘性账号
-      if (stickyUid && uid === stickyUid && (!hasUrgentExpiring || inUrgentCohort)) {
+      // 非免费模型下，已知缓存余量为 0 的账号后置
+      if (!isFree && !(freeRealmsSet && freeRealmsSet.has(realm)) && tier > 0 && creditInfo && creditInfo.remain <= 0) {
+        penalty += 30000;
+      }
+
+      // 8. Sticky 会话亲和奖励
+      if (stickyUid && uid === stickyUid && (!useExpiringPriority || inUrgentCohort)) {
         penalty -= 500;
       }
 
-      // 8. 常规余额比例微调
+      // 9. 常规余额比例权重
       if (creditInfo && creditInfo.remain > 0 && maxRemain > 0) {
         penalty -= (creditInfo.remain / maxRemain) * 120;
       }
 
-      // 9. 优先活跃账号微调
-      if (uid === this.store.activeUid) {
-        penalty -= 50;
+      // 10. 原版 Go 闲置补偿 (idleWeight)：久未使用的账号获得权重加成，防止单号被反复打干
+      if (idleMax > 0 && idlePerHour > 0) {
+        const lastUsed = this.lastUsedAt.get(uid) || 0;
+        const idleScore = lastUsed <= 0
+          ? idleMax
+          : Math.min(idleMax, Math.max(0, (now - lastUsed) / 3600000) * idlePerHour);
+        penalty -= idleScore * 20;
       }
 
-      return { account: acc, score: penalty };
+      // 11. 并发防撞号短窗（100ms 内刚被选中过的账号适度让路）
+      const lastPicked = this.lastUsedAt.get(uid) || 0;
+      if (lastPicked > 0 && now - lastPicked < MIN_PICK_GAP_MS) {
+        penalty += 120;
+      }
+
+      // 12. 轻微主号微调（不再压倒闲置补偿）
+      if (uid === this.store.activeUid) {
+        penalty -= 10;
+      }
+
+      return { account: acc, score: penalty, seq: this.usedSeq.get(uid) || 0 };
     });
 
-    scored.sort((a, b) => a.score - b.score);
+    scored.sort((a, b) => (a.score !== b.score ? a.score - b.score : a.seq - b.seq));
     return scored.map((s) => s.account);
   }
 
@@ -931,8 +1207,32 @@ export class Scheduler {
       throw wafErr;
     }
 
-    const pickOpts = { sessionKey: options.sessionKey, bareModel, isFree: Boolean(options.isFree) };
+    const strictRealm = Boolean(
+      options.strictRealm ||
+      (targetRealm && options.isFree) ||
+      (targetRealm && options.hasBackupCandidate)
+    );
+    const pickOpts = {
+      sessionKey: options.sessionKey,
+      bareModel,
+      isFree: Boolean(options.isFree),
+      freeRealms: options.freeRealms,
+      strictRealm
+    };
     let candidates = this.pickCandidates(targetRealm, pickOpts);
+    if (options.isFree || options.hasBackupCandidate) {
+      const nonCooling = candidates.filter((a) => !this.isCoolingDown(a.account.uid, bareModel));
+      if (nonCooling.length > 0) {
+        candidates = nonCooling;
+      } else if (options.hasBackupCandidate || candidates.every((a) => this.isCoolingDown(a.account.uid, bareModel))) {
+        // 免费/多模型队列下当前候选全部处于冷却保护期（或目标域均冷却），立即失败交由上层切换下一个免费模型，绝不硬撞冷却账号或跨区打付费号
+        const diag = this.getPoolDiagnostics(bareModel, strictRealm ? targetRealm : null);
+        const fastErr = new Error(diag.summary ? `model ${bareModel || rawModel} cooling down (${diag.summary})` : 'all accounts cooling down');
+        fastErr.status = diag.isRateLimited ? 429 : 503;
+        fastErr.kind = ErrKind.SOFT_RATE;
+        throw fastErr;
+      }
+    }
     let lastError = null;
     const attempted = new Set();
 
@@ -1054,7 +1354,10 @@ export class Scheduler {
       if (!uid) continue;
       try {
         const bal = await this.client.fetchBalance(acc);
-        this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt);
+        const soonHrs = Number(this.configStore?.get?.('expiringSoonHours') || 168);
+        const buckets = this._extractExpiringBuckets(bal.packages, soonHrs);
+        this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt, buckets);
+        acc.balance = bal;
         this.reenableIfCredits(uid, bal.remain);
         synced++;
       } catch (_) {
@@ -1062,7 +1365,60 @@ export class Scheduler {
       }
       await new Promise((r) => setTimeout(r, 200));
     }
+    this.store?.save?.();
     return { total: accounts.length, synced, failed };
+  }
+
+  /**
+   * 账号遇到积分耗尽 (HARD_CREDIT) 时异步触发官方补偿/礼包/签到与余额刷新抢救
+   */
+  _scheduleCreditCompensationRecovery(account) {
+    const uid = account?.account?.uid;
+    if (!uid || !this.client || typeof this.client.fetchBalance !== 'function') return;
+    if (this.store?.skipDiscovery) return;
+    const cfg = this.configStore ? this.configStore.getAll() : {};
+    if (cfg.autoCheckin === false) return;
+    const now = Date.now();
+    const last = this._compRecoveryAt.get(uid) || 0;
+    if (now - last < COMP_RECOVERY_COOLDOWN_MS) return;
+    this._compRecoveryAt.set(uid, now);
+
+    Promise.resolve()
+      .then(() => this.recoverCreditWithCompensation(account))
+      .catch(() => {});
+  }
+
+  async recoverCreditWithCompensation(account) {
+    const uid = account?.account?.uid;
+    if (!uid || !account.auth?.accessToken) return { recovered: false, remain: 0 };
+    try { await performCheckin(account); } catch (_) {}
+    try { await claimGift(account); } catch (_) {}
+    try { await claimCompensation(account); } catch (_) {}
+    try {
+      const bal = await this.client.fetchBalance(account);
+      const soonHrs = Number(this.configStore?.get?.('expiringSoonHours') || 168);
+      const buckets = this._extractExpiringBuckets(bal.packages, soonHrs);
+      this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt, buckets);
+      account.balance = bal;
+      this.store?.save?.();
+      const revived = this.reenableIfCredits(uid, bal.remain);
+      return { recovered: Boolean(revived || bal.remain > 0), remain: bal.remain };
+    } catch (_) {
+      return { recovered: false, remain: 0 };
+    }
+  }
+
+  /**
+   * 每日开机补偿兜底：错过整点排程时，启动后对全池启用账号执行当日一次全套福利与活动补偿领取
+   */
+  async runDailyWelfareCatchup(force = false) {
+    const { date } = getCSTDateHour();
+    if (!force && this._welfareCatchupDate === date) {
+      return { skipped: true, date };
+    }
+    this._welfareCatchupDate = date;
+    this._scheduleSaveState();
+    return this.runAllWelfare();
   }
 
   /**

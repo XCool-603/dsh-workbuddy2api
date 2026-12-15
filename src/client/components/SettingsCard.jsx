@@ -3,6 +3,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
+import { copyToClipboard } from '../utils/clipboard.js';
 
 function uint8ToBase64(bytes) {
   let binary = '';
@@ -102,7 +103,17 @@ export function SettingsCard({ t }) {
   const [alertsDraft, setAlertsDraft] = useState({ enabled: false, minCredit: 50, webhooksText: '', events: ['ban', '401', 'cooling', 'low_credit'] });
   const [schedDraft, setSchedDraft] = useState({ checkin: '9, 21', travel: '9, 21', tasks: '11', school: '12', cat: '1', keepalive: '22' });
   const [usersList, setUsersList] = useState([]);
-  const [newUserDraft, setNewUserDraft] = useState({ username: '', password: '', role: 'user', dailyCreditLimit: 0, rpm: 0 });
+  const [newUserDraft, setNewUserDraft] = useState({ username: '', password: '', role: 'user', dailyCreditLimit: '0', rpm: '0' });
+  const [copiedKey, setCopiedKey] = useState('');
+  const [toastMsg, setToastMsg] = useState('');
+  const draftsHydratedRef = useRef(false);
+  const toastTimerRef = useRef(null);
+
+  const showToast = (msg) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), 3200);
+  };
 
   const notifyBalanceUpdate = () => {
     try {
@@ -114,7 +125,7 @@ export function SettingsCard({ t }) {
     setActivityLogs((prev) => [`[${new Date().toLocaleTimeString()}] ${msg}`, ...prev.slice(0, 29)]);
   };
 
-  const fetchStatus = async (refresh = false) => {
+  const fetchStatus = async (refresh = false, syncDrafts = false) => {
     try {
       const res = await fetch(`/plugins/dsh-workbuddy2api/status${refresh ? '?refresh=1' : ''}`);
       if (res.ok) {
@@ -123,14 +134,15 @@ export function SettingsCard({ t }) {
         if (!selectedUid && data.activeUid) {
           setSelectedUid(data.activeUid);
         }
-        if (data.config) {
+        if (data.config && (!draftsHydratedRef.current || refresh || syncDrafts)) {
+          draftsHydratedRef.current = true;
           setCfgDraft((prev) => ({ ...prev, ...data.config }));
           const wl = data.config.ipWhitelist || {};
           setIpWlDraft({ enabled: Boolean(wl.enabled), allowLocalhost: wl.allowLocalhost !== false, text: (wl.allowedIPs || []).join('\n') });
           const al = data.config.alerts || {};
           setAlertsDraft({
             enabled: Boolean(al.enabled),
-            minCredit: al.minCredit ?? 50,
+            minCredit: String(al.minCredit ?? 50),
             webhooksText: (al.webhooks || []).join('\n'),
             events: al.events || ['ban', '401', 'cooling', 'low_credit']
           });
@@ -227,6 +239,7 @@ export function SettingsCard({ t }) {
     fetchModels();
     return () => {
       if (oauthTimerRef.current) clearInterval(oauthTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
 
@@ -447,9 +460,20 @@ export function SettingsCard({ t }) {
     setModelsData((prev) => ({ ...prev, enabledModels: Array.from(current) }));
   };
 
-  const copyText = (txt, title) => {
-    if (navigator?.clipboard) {
-      navigator.clipboard.writeText(txt).then(() => setActionMsg(`📋 已复制 ${title}`)).catch(() => {});
+  const copyText = async (txt, title, btnKey = '') => {
+    const ok = await copyToClipboard(txt);
+    if (ok) {
+      const msg = `📋 已复制 ${title}`;
+      setActionMsg(msg);
+      showToast(msg);
+      if (btnKey) {
+        setCopiedKey(btnKey);
+        setTimeout(() => setCopiedKey((cur) => (cur === btnKey ? '' : cur)), 1800);
+      }
+    } else {
+      const errMsg = `⚠️ 浏览器限制无法自动复制，请手动全选复制 ${title}`;
+      setActionMsg(errMsg);
+      showToast(errMsg);
     }
   };
 
@@ -495,14 +519,23 @@ export function SettingsCard({ t }) {
   const handleSaveConfig = async () => {
     setLoading(true);
     try {
+      const payload = {
+        ...cfgDraft,
+        maxInFlightCN: Math.max(1, Number(cfgDraft.maxInFlightCN) || 3),
+        maxInFlightGlobal: Math.max(1, Number(cfgDraft.maxInFlightGlobal) || 2),
+        queueTimeoutMs: Math.max(0, Number(cfgDraft.queueTimeoutMs ?? 60000) || 0),
+        streamIdleTimeoutMs: Math.max(0, Number(cfgDraft.streamIdleTimeoutMs ?? 90000) || 0)
+      };
       const res = await fetch('/plugins/dsh-workbuddy2api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cfgDraft)
+        body: JSON.stringify(payload)
       });
       const data = await res.json();
-      setActionMsg(data.ok ? '✅ 网关运行参数已保存并即时生效' : `❌ ${data.error}`);
-      await fetchStatus(false);
+      const msg = data.ok ? '✅ 网关运行参数已保存并即时生效' : `❌ ${data.error}`;
+      setActionMsg(msg);
+      showToast(msg);
+      await fetchStatus(false, true);
     } finally {
       setLoading(false);
     }
@@ -518,7 +551,7 @@ export function SettingsCard({ t }) {
     <div className="wb2a-card">
       <div className="wb2a-header">
         <div className="wb2a-title">
-          <span>⚡ WorkBuddy 2API 全功能网关控制台</span>
+          <span>🤖 WorkBuddy 2API 全功能网关控制台</span>
           <span className="wb2a-badge wb2a-badge-success">在线 :{port}</span>
         </div>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -728,6 +761,13 @@ export function SettingsCard({ t }) {
                   )}
                   <button className="wb2a-btn wb2a-btn-secondary wb2a-btn-sm" onClick={() => setPacksModalAcc(acc)}>
                     包明细({bal.activePackCount || 0})
+                  </button>
+                  <button
+                    className={`wb2a-btn wb2a-btn-secondary wb2a-btn-sm ${copiedKey === `uid-${acc.uid}` ? 'wb2a-btn-copied' : ''}`}
+                    onClick={() => copyText(acc.uid, `${acc.nickname || '账号'} UID`, `uid-${acc.uid}`)}
+                    title="复制账号 UID"
+                  >
+                    {copiedKey === `uid-${acc.uid}` ? '✓ UID' : '复制UID'}
                   </button>
                   <button
                     className="wb2a-btn wb2a-btn-secondary wb2a-btn-sm"
@@ -1110,14 +1150,34 @@ export function SettingsCard({ t }) {
             <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>🎁 官方专属邀请中心</div>
             <div style={{ fontSize: 12, color: '#475569', marginBottom: 8, lineHeight: 1.7 }}>
               邀请码: <strong style={{ color: '#2563eb' }}>{inviteInfo?.inviteCode || '暂未分配'}</strong>
+              {inviteInfo?.inviteCode && (
+                <button
+                  type="button"
+                  className={`wb2a-btn wb2a-btn-secondary wb2a-btn-sm ${copiedKey === 'invite-code' ? 'wb2a-btn-copied' : ''}`}
+                  style={{ marginLeft: 6, padding: '1px 6px', fontSize: 10 }}
+                  onClick={() => copyText(inviteInfo.inviteCode, '邀请码', 'invite-code')}
+                >
+                  {copiedKey === 'invite-code' ? '✓ 已复制' : '📋 复制'}
+                </button>
+              )}
               {' · '}已邀请: {inviteInfo?.invitedCount || 0} 人 (有效 {inviteInfo?.validInviteCount || 0})
               {' · '}累计奖励: <strong style={{ color: '#059669' }}>+{inviteInfo?.rewardCredit || 0}</strong> 积分
               <br />
               专属链接:{' '}
               {inviteInfo?.inviteUrl ? (
-                <a href={inviteInfo.inviteUrl} target="_blank" rel="noreferrer" style={{ color: '#2563eb', fontWeight: 500 }}>
-                  {inviteInfo.inviteUrl}
-                </a>
+                <>
+                  <a href={inviteInfo.inviteUrl} target="_blank" rel="noreferrer" style={{ color: '#2563eb', fontWeight: 500 }}>
+                    {inviteInfo.inviteUrl}
+                  </a>
+                  <button
+                    type="button"
+                    className={`wb2a-btn wb2a-btn-secondary wb2a-btn-sm ${copiedKey === 'invite-url' ? 'wb2a-btn-copied' : ''}`}
+                    style={{ marginLeft: 6, padding: '1px 6px', fontSize: 10 }}
+                    onClick={() => copyText(inviteInfo.inviteUrl, '邀请链接', 'invite-url')}
+                  >
+                    {copiedKey === 'invite-url' ? '✓ 已复制' : '📋 复制链接'}
+                  </button>
+                </>
               ) : (
                 <span>-</span>
               )}
@@ -1675,6 +1735,13 @@ export function SettingsCard({ t }) {
                 <button className="wb2a-btn wb2a-btn-success wb2a-btn-sm" onClick={handleRunPlayground} disabled={pgRunning}>
                   {pgRunning ? '⏳ 请求执行中...' : '🚀 发送测试'}
                 </button>
+                <button
+                  type="button"
+                  className={`wb2a-btn wb2a-btn-secondary wb2a-btn-sm ${copiedKey === 'pg-output' ? 'wb2a-btn-copied' : ''}`}
+                  onClick={() => copyText(pgOutput, '测试输出', 'pg-output')}
+                >
+                  {copiedKey === 'pg-output' ? '✓ 已复制' : '📋 复制结果'}
+                </button>
               </div>
               <pre className="wb2a-code" style={{ minHeight: 110, maxHeight: 220 }}>{pgOutput}</pre>
             </div>
@@ -1844,36 +1911,40 @@ export function SettingsCard({ t }) {
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>国内版 CN 单号最大并发:</div>
               <input
                 type="number"
+                min="1"
                 className="wb2a-input"
-                value={cfgDraft.maxInFlightCN || 3}
-                onChange={(e) => setCfgDraft({ ...cfgDraft, maxInFlightCN: Number(e.target.value) })}
+                value={cfgDraft.maxInFlightCN ?? ''}
+                onChange={(e) => setCfgDraft({ ...cfgDraft, maxInFlightCN: e.target.value })}
               />
             </div>
             <div>
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>国际版 Global 单号最大并发:</div>
               <input
                 type="number"
+                min="1"
                 className="wb2a-input"
-                value={cfgDraft.maxInFlightGlobal || 2}
-                onChange={(e) => setCfgDraft({ ...cfgDraft, maxInFlightGlobal: Number(e.target.value) })}
+                value={cfgDraft.maxInFlightGlobal ?? ''}
+                onChange={(e) => setCfgDraft({ ...cfgDraft, maxInFlightGlobal: e.target.value })}
               />
             </div>
             <div>
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>并发队列等待超时 (ms):</div>
               <input
                 type="number"
+                min="0"
                 className="wb2a-input"
-                value={cfgDraft.queueTimeoutMs ?? 60000}
-                onChange={(e) => setCfgDraft({ ...cfgDraft, queueTimeoutMs: Number(e.target.value) })}
+                value={cfgDraft.queueTimeoutMs ?? ''}
+                onChange={(e) => setCfgDraft({ ...cfgDraft, queueTimeoutMs: e.target.value })}
               />
             </div>
             <div>
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>流式空闲断连超时 (ms):</div>
               <input
                 type="number"
+                min="0"
                 className="wb2a-input"
-                value={cfgDraft.streamIdleTimeoutMs ?? 90000}
-                onChange={(e) => setCfgDraft({ ...cfgDraft, streamIdleTimeoutMs: Number(e.target.value) })}
+                value={cfgDraft.streamIdleTimeoutMs ?? ''}
+                onChange={(e) => setCfgDraft({ ...cfgDraft, streamIdleTimeoutMs: e.target.value })}
               />
             </div>
             <div>
@@ -1893,7 +1964,9 @@ export function SettingsCard({ t }) {
                 onChange={(e) => setCfgDraft({ ...cfgDraft, promptMode: e.target.value })}
               >
                 <option value="none">关闭 (保持请求原样)</option>
+                <option value="passthrough">透传 (passthrough)</option>
                 <option value="append">追加末尾 (append)</option>
+                <option value="custom">自定义替换 (custom)</option>
                 <option value="replace">全局替换 (replace)</option>
               </select>
             </div>
@@ -2078,10 +2151,11 @@ export function SettingsCard({ t }) {
                 低积分预警阈值:{' '}
                 <input
                   type="number"
+                  min="0"
                   className="wb2a-input"
                   style={{ width: 70, display: 'inline-block' }}
-                  value={alertsDraft.minCredit}
-                  onChange={(e) => setAlertsDraft({ ...alertsDraft, minCredit: Number(e.target.value) })}
+                  value={alertsDraft.minCredit ?? ''}
+                  onChange={(e) => setAlertsDraft({ ...alertsDraft, minCredit: e.target.value })}
                 />
               </label>
             </div>
@@ -2160,26 +2234,79 @@ export function SettingsCard({ t }) {
               </button>
             </div>
             <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap' }}>
-              <input className="wb2a-input" style={{ width: 100 }} placeholder="新用户名" value={newUserDraft.username} onChange={(e) => setNewUserDraft({ ...newUserDraft, username: e.target.value })} />
-              <input className="wb2a-input" style={{ width: 100 }} type="password" placeholder="密码" value={newUserDraft.password} onChange={(e) => setNewUserDraft({ ...newUserDraft, password: e.target.value })} />
-              <input className="wb2a-input" style={{ width: 85 }} type="number" placeholder="日限额" value={newUserDraft.dailyCreditLimit} onChange={(e) => setNewUserDraft({ ...newUserDraft, dailyCreditLimit: Number(e.target.value) })} />
-              <input className="wb2a-input" style={{ width: 70 }} type="number" placeholder="RPM" value={newUserDraft.rpm} onChange={(e) => setNewUserDraft({ ...newUserDraft, rpm: Number(e.target.value) })} />
+              <input className="wb2a-input" style={{ width: 110 }} placeholder="新用户名" value={newUserDraft.username} onChange={(e) => setNewUserDraft({ ...newUserDraft, username: e.target.value })} />
+              <input className="wb2a-input" style={{ width: 110 }} type="password" placeholder="密码" value={newUserDraft.password} onChange={(e) => setNewUserDraft({ ...newUserDraft, password: e.target.value })} />
+              <input className="wb2a-input" style={{ width: 85 }} type="number" min="0" placeholder="日限额" value={newUserDraft.dailyCreditLimit ?? ''} onChange={(e) => setNewUserDraft({ ...newUserDraft, dailyCreditLimit: e.target.value })} />
+              <input className="wb2a-input" style={{ width: 70 }} type="number" min="0" placeholder="RPM" value={newUserDraft.rpm ?? ''} onChange={(e) => setNewUserDraft({ ...newUserDraft, rpm: e.target.value })} />
               <button
                 className="wb2a-btn wb2a-btn-success wb2a-btn-sm"
                 onClick={async () => {
+                  const payload = {
+                    ...newUserDraft,
+                    dailyCreditLimit: Math.max(0, Number(newUserDraft.dailyCreditLimit) || 0),
+                    rpm: Math.max(0, Number(newUserDraft.rpm) || 0)
+                  };
                   const r = await fetch('/plugins/dsh-workbuddy2api/admin/users/create', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(newUserDraft)
+                    body: JSON.stringify(payload)
                   });
                   const d = await r.json();
-                  setActionMsg(d.ok ? `👤 已创建租户 ${d.user?.username} (${d.user?.apiKey})` : `❌ ${d.error}`);
+                  const msg = d.ok ? `👤 已创建租户 ${d.user?.username} (${d.user?.apiKey})` : `❌ ${d.error}`;
+                  setActionMsg(msg);
+                  showToast(msg);
+                  if (d.ok) {
+                    setNewUserDraft({ username: '', password: '', role: 'user', dailyCreditLimit: '0', rpm: '0' });
+                  }
                   fetchAdminUsers();
                 }}
               >
                 + 添加租户
               </button>
             </div>
+            {usersList.length > 0 && (
+              <div style={{ maxHeight: 150, overflowY: 'auto', marginBottom: 6 }}>
+                {usersList.map((u) => (
+                  <div key={u.username} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, padding: '4px 6px', fontSize: 11, borderBottom: '1px solid #e2e8f0', flexWrap: 'wrap' }}>
+                    <span>
+                      <strong>{u.username}</strong>{' '}
+                      <span className="wb2a-badge">{u.role === 'admin' ? '管理员' : (u.modelScope || 'all')}</span>{' '}
+                      <span style={{ color: '#64748b' }}>日限:{u.dailyCreditLimit || '不限'} RPM:{u.rpm || '不限'}</span>
+                    </span>
+                    <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                      {u.apiKey && (
+                        <button
+                          type="button"
+                          className={`wb2a-btn wb2a-btn-secondary wb2a-btn-sm ${copiedKey === `ukey-${u.username}` ? 'wb2a-btn-copied' : ''}`}
+                          style={{ padding: '2px 7px', fontSize: 10 }}
+                          onClick={() => copyText(u.apiKey, `${u.username} API Key`, `ukey-${u.username}`)}
+                        >
+                          {copiedKey === `ukey-${u.username}` ? '✓ 已复制' : '📋 复制Key'}
+                        </button>
+                      )}
+                      {u.username !== 'admin' && (
+                        <button
+                          type="button"
+                          className="wb2a-btn wb2a-btn-danger wb2a-btn-sm"
+                          style={{ padding: '2px 7px', fontSize: 10 }}
+                          onClick={async () => {
+                            await fetch('/plugins/dsh-workbuddy2api/admin/users/delete', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ username: u.username })
+                            });
+                            showToast(`🗑️ 已删除用户 ${u.username}`);
+                            fetchAdminUsers();
+                          }}
+                        >
+                          删
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
             {updateInfo && (
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>
                 当前 v{updateInfo.currentVersion} · 最新 {updateInfo.latestVersion || '-'} {updateInfo.hasUpdate ? '⚠️ 有新版本可用' : '✅ 已是最新'}
@@ -2222,7 +2349,14 @@ export function SettingsCard({ t }) {
                 <div key={idx} style={{ background: '#f8fafc', border: '1px solid #dbe5f1', borderRadius: 8, padding: '8px 10px', transition: 'all 0.2s' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                     <strong style={{ fontSize: 11, color: '#1e3a8a' }}>{c.title}</strong>
-                    <button className="wb2a-btn wb2a-btn-secondary wb2a-btn-sm" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => copyText(c.copy, c.title)}>📋 复制</button>
+                    <button
+                      type="button"
+                      className={`wb2a-btn wb2a-btn-secondary wb2a-btn-sm ${copiedKey === `guide-${idx}` ? 'wb2a-btn-copied' : ''}`}
+                      style={{ padding: '2px 7px', fontSize: 10 }}
+                      onClick={() => copyText(c.copy, c.title, `guide-${idx}`)}
+                    >
+                      {copiedKey === `guide-${idx}` ? '✓ 已复制' : '📋 复制'}
+                    </button>
                   </div>
                   <div style={{ fontFamily: 'Consolas, monospace', fontSize: 10.5, color: '#2563eb', wordBreak: 'break-all', background: '#ffffff', padding: '3px 6px', borderRadius: 5, border: '1px solid #e2e8f0' }}>{c.val}</div>
                 </div>
@@ -2231,7 +2365,7 @@ export function SettingsCard({ t }) {
           </div>
 
           <div style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#64748b' }}>
-            <span>⚡ WorkBuddy 2API · 多账号模型调度网关</span>
+            <span>🤖 WorkBuddy 2API · 多账号模型调度网关</span>
             <div style={{ display: 'flex', gap: 10 }}>
               <a href={`http://127.0.0.1:${port}/healthz`} target="_blank" rel="noreferrer" style={{ color: '#2563eb', textDecoration: 'none' }}>健康探针</a>
               <a href={`http://127.0.0.1:${port}/portal`} target="_blank" rel="noreferrer" style={{ color: '#2563eb', textDecoration: 'none' }}>公开门户</a>
@@ -2403,7 +2537,7 @@ export function SettingsCard({ t }) {
                     <tr key={i} style={{ borderBottom: '1px solid #e2e8f0' }}>
                       <td style={{ padding: 6 }}><strong>{p.name}</strong></td>
                       <td style={{ padding: 6, color: '#2563eb', fontWeight: 700 }}>{p.remain}</td>
-                      <td style={{ padding: 6 }}>{p.total}</td>
+                      <td style={{ padding: 6 }}>{p.size ?? p.total ?? 0}</td>
                       <td style={{ padding: 6 }}>{p.used}</td>
                       <td style={{ padding: 6, color: '#64748b' }}>{p.expireTime || '永久'}</td>
                     </tr>
@@ -2417,6 +2551,7 @@ export function SettingsCard({ t }) {
           </div>
         </div>
       )}
+      {toastMsg && <div className="wb2a-toast">{toastMsg}</div>}
     </div>
   );
 }

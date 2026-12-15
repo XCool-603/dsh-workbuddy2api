@@ -27,7 +27,25 @@ export function SidebarPanel({ close }) {
 export function SidebarGlyph() {
   return (
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24 }} title="WorkBuddy 2API">
-      <span style={{ fontSize: 15 }}>⚡</span>
+      <svg
+        viewBox="0 0 24 24"
+        width="16"
+        height="16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <path d="M12 4v3" />
+        <circle cx="12" cy="3" r="1" fill="currentColor" stroke="none" />
+        <rect x="5" y="7" width="14" height="12" rx="4" />
+        <path d="M3 12v2" />
+        <path d="M21 12v2" />
+        <circle cx="9.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+        <circle cx="14.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+        <path d="M9.5 15.5h5" />
+      </svg>
     </div>
   );
 }

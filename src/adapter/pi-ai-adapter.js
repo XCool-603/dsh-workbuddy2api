@@ -4,7 +4,8 @@
  * 流式思维链、全工具调用、用量统计与多账号容灾。
  */
 
-import { PROVIDER_NAME, PROVIDER_ALIAS, STATIC_MODELS } from '../constants.js';
+import { PROVIDER_NAME, PROVIDER_ALIAS, STATIC_MODELS, ErrKind } from '../constants.js';
+import { extractUsageFromPayload } from '../server/sse.js';
 
 function extractText(content) {
   if (typeof content === 'string') return content;
@@ -231,9 +232,18 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
     },
 
     async *stream(options) {
-      const actualModel = loopback.resolveModel(options.model || 'auto-free');
-      const reqBody = await toOpenAIRequest({ ...options, model: actualModel }, ctx);
+      const runtimeCfg = typeof loopback._getRuntimeConfig === 'function' ? loopback._getRuntimeConfig() : { autoFreeEnabled: true };
+      const catalogMap = typeof loopback.getModelCatalogMap === 'function' ? loopback.getModelCatalogMap() : new Map();
+      const rawReqModel = String(options.model || '').trim();
+      const isGenericAuto = !rawReqModel || rawReqModel.toLowerCase() === 'auto' || rawReqModel.toLowerCase() === 'default-model';
+      const targetModel = (isGenericAuto && runtimeCfg.autoFreeEnabled !== false) ? 'auto-free' : (rawReqModel || 'auto-free');
+      const candidates = typeof loopback.resolveModelCandidates === 'function'
+        ? loopback.resolveModelCandidates(targetModel)
+        : [loopback.resolveModel(targetModel)];
+      const sessionKey = options.sessionId ? String(options.sessionId) : '';
 
+      let actualModel = candidates[0] || loopback.resolveModel(targetModel);
+      let modelMeta = catalogMap.get(actualModel) || catalogMap.get(actualModel.replace(/^(cn:|global:|solo:|trae:)/i, '')) || STATIC_MODELS.find((m) => m.id === actualModel);
       let execution = null;
       let nextBlockIndex = 0;
       let reasoningIdx = null;
@@ -242,6 +252,7 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
       let textBuf = '';
       const toolCalls = new Map(); // stream tcIdx -> { blockIdx, id, name, args }
       let lastUsage = null;
+      let extractedUsage = null;
       let finishReason = '';
       let hasContent = false;
 
@@ -292,12 +303,55 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
 
       try {
         if (scheduler && client) {
-          execution = await scheduler.executeWithFailover(actualModel, async (account) => {
-            return await client.chatStream(account, reqBody, options.signal, {
-              conversationId: options.sessionId ? String(options.sessionId) : undefined
-            });
-          });
+          let lastCandErr = null;
+          for (let candIdx = 0; candIdx < candidates.length; candIdx++) {
+            const candModel = candidates[candIdx];
+            if (candIdx < candidates.length - 1 && scheduler.isRouteModelCooling?.(candModel)) {
+              continue;
+            }
+            actualModel = candModel;
+            modelMeta = catalogMap.get(actualModel) || catalogMap.get(actualModel.replace(/^(cn:|global:|solo:|trae:)/i, '')) || STATIC_MODELS.find((m) => m.id === actualModel);
+            const reqBody = await toOpenAIRequest({ ...options, model: actualModel }, ctx);
+            const freeRealms = typeof loopback.getFreeRealmsForModel === 'function'
+              ? loopback.getFreeRealmsForModel(actualModel, catalogMap)
+              : [];
+            try {
+              execution = await scheduler.executeWithFailover(
+                actualModel,
+                async (account) => {
+                  return await client.chatStream(account, reqBody, options.signal, {
+                    conversationId: sessionKey || undefined
+                  });
+                },
+                {
+                  sessionKey,
+                  isFree: Boolean(modelMeta?.isFree),
+                  freeRealms,
+                  hasBackupCandidate: candIdx < candidates.length - 1
+                }
+              );
+              break;
+            } catch (candErr) {
+              lastCandErr = candErr;
+              if (
+                candErr.kind === ErrKind.CONTENT_BLOCKED ||
+                candErr.kind === ErrKind.IMAGE_INVALID ||
+                candErr.kind === ErrKind.PROMPT_TOO_LONG ||
+                candErr.kind === ErrKind.BAD_PARAMS ||
+                candErr.code === 'waf_ip_blocked'
+              ) {
+                throw candErr;
+              }
+              if (candIdx < candidates.length - 1) {
+                scheduler.tripRouteModel?.(candModel, 60000);
+              }
+            }
+          }
+          if (!execution) {
+            throw lastCandErr || new Error('all accounts and candidate models are unavailable, please retry later');
+          }
         } else {
+          const reqBody = await toOpenAIRequest({ ...options, model: actualModel }, ctx);
           // 降级：走本地 Loopback HTTP
           const res = await fetch(`${getBaseUrl()}/chat/completions`, {
             method: 'POST',
@@ -356,6 +410,8 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
 
             if (parsed.usage) {
               lastUsage = parsed.usage;
+              const uEx = extractUsageFromPayload(parsed);
+              if (uEx) extractedUsage = uEx;
             }
 
             const choice = parsed.choices?.[0];
@@ -439,7 +495,35 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
         const inTok = lastUsage?.prompt_tokens ?? 20;
         const outTok = lastUsage?.completion_tokens ?? Math.max(1, Math.ceil(totalChars / 4));
         const cachedTok = lastUsage?.prompt_tokens_details?.cached_tokens ?? 0;
-        ledger?.record?.(actualModel, inTok, outTok, cachedTok > 0);
+        const accUid = execution?.account?.account?.uid || '';
+        const observed = extractedUsage || {
+          promptTokens: inTok,
+          completionTokens: outTok,
+          totalTokens: inTok + outTok,
+          cacheHitTokens: cachedTok,
+          cacheHit: cachedTok > 0,
+          credit: 0,
+          hasCredit: false,
+          quota: null
+        };
+        if (accUid && typeof loopback._handleObservedUsageCost === 'function') {
+          loopback._handleObservedUsageCost(accUid, actualModel, modelMeta, observed, sessionKey);
+        } else if (accUid && scheduler && observed.hasCredit) {
+          scheduler.noteModelCost?.(accUid, actualModel, observed.credit, observed.totalTokens);
+          if (observed.credit > 0) scheduler.deductAccountCredits?.(accUid, observed.credit);
+        }
+        ledger?.record?.(actualModel, inTok, outTok, cachedTok > 0, observed);
+        ledger?.addRequestLog?.({
+          model: actualModel,
+          rate: modelMeta?.rate || '-',
+          mode: 'dsh',
+          protocol: 'dsh',
+          status: 200,
+          uid: accUid,
+          account: execution?.account?.account?.nickname || (accUid ? accUid.slice(0, 8) : '-'),
+          realm: execution?.account?.auth?.realm || '-',
+          ...observed
+        });
 
         yield {
           type: 'usage',
