@@ -4,6 +4,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import {
   CN_CHAT_BASE,
   CN_BILLING_BASE,
@@ -25,8 +26,9 @@ import { isVideoModel, executeVideoChatBridge } from './video.js';
 import { isInvalidImageData, isModelBlockedBody } from './hint.js';
 import { ModelCatalogEnricher } from './model-catalog.js';
 
-const CLIENT_VERSION = '5.5.4';
-const CLI_VERSION = '2.137.1';
+const CLIENT_VERSION = '5.11.3';
+const CLI_VERSION = '2.176.0';
+const DEFAULT_GZIP_MIN_BYTES = 32768;
 
 function deriveAccountStableID(uid, purpose) {
   return crypto.createHash('sha256').update(`wb2a:${purpose}:${uid || ''}`).digest('hex').slice(0, 36);
@@ -57,6 +59,7 @@ export class UpstreamClient {
     this.customUA = options.userAgent || '';
     this.onTokenRefresh = options.onTokenRefresh || null;
     this.deviceTokenPath = options.deviceTokenPath || process.env.WB_DEVICE_TOKEN_FILE || '';
+    this.gzipMinBytes = options.gzipMinBytes ?? DEFAULT_GZIP_MIN_BYTES;
     this._deviceTokenCache = { path: '', token: '', readAt: 0 };
     this.modelCatalog = options.modelCatalog || new ModelCatalogEnricher({ dshHome: options.dshHome });
     this.refreshFlights = new Map();
@@ -145,10 +148,14 @@ export class UpstreamClient {
 
     if (isChat) {
       headers['X-Agent-Purpose'] = 'conversation';
+      headers['X-Agent-Intent'] = 'conversation';
       headers['X-IDE-Name'] = 'WorkBuddy';
       headers['X-IDE-Type'] = 'WorkBuddy';
       headers['X-IDE-Version'] = CLIENT_VERSION;
       headers['X-Product'] = 'WorkBuddy';
+      headers['X-Client-Product'] = 'WorkBuddy';
+      headers['X-Client-Version'] = CLIENT_VERSION;
+      headers['X-Product-Version'] = CLIENT_VERSION;
 
       const convId = meta.conversationId || crypto.randomUUID();
       const convReqId = meta.conversationRequestId || crypto.randomBytes(16).toString('hex');
@@ -514,6 +521,7 @@ export class UpstreamClient {
         supportsReasoning: Boolean(item.supportsReasoning),
         supportsToolCall: Boolean(item.supportsToolCall ?? true),
         onlyReasoning: Boolean(item.onlyReasoning),
+        canDisableThinking: item.reasoning?.canDisableThinking,
         contextWindow: limits.contextWindow,
         maxTokens: limits.maxTokens,
         supportedEfforts,
@@ -610,10 +618,17 @@ export class UpstreamClient {
     };
     const headers = this.buildHeaders(account, true, chatMeta);
 
+    const bodyJson = JSON.stringify(upstreamBody);
+    let postBody = bodyJson;
+    if (this.gzipMinBytes > 0 && Buffer.byteLength(bodyJson, 'utf8') >= this.gzipMinBytes) {
+      postBody = zlib.gzipSync(bodyJson);
+      headers['Content-Encoding'] = 'gzip';
+    }
+
     let res = await fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify(upstreamBody),
+      body: postBody,
       signal
     });
 
@@ -622,10 +637,13 @@ export class UpstreamClient {
       try {
         await this.refreshToken(account);
         const retryHeaders = this.buildHeaders(account, true, chatMeta);
+        if (headers['Content-Encoding'] === 'gzip') {
+          retryHeaders['Content-Encoding'] = 'gzip';
+        }
         res = await fetch(url, {
           method: 'POST',
           headers: retryHeaders,
-          body: JSON.stringify(upstreamBody),
+          body: postBody,
           signal
         });
       } catch (_) {}

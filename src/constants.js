@@ -41,7 +41,7 @@ export const PROVIDER_NAME = 'workbuddy';
 export const PROVIDER_ALIAS = 'workbuddy2api';
 export const SETTINGS_NS = 'settings.workbuddy2api';
 export const SIDEBAR_PANEL_ID = 'workbuddy2api-panel';
-export const SERVICE_VERSION = '1.3.6';
+export const SERVICE_VERSION = '1.3.7';
 export const GITHUB_REPO = 'XCool-603/dsh-workbuddy2api';
 
 export const DEFAULT_GATEWAY_PORT = 7863;
@@ -114,10 +114,17 @@ export const CN_EFFORT_FALLBACK = {
   'hy3-x': { efforts: ['low', 'high'], defaultEffort: 'high' },
   'glm-5.3': { efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
   'glm-5.3-flash': { efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+  'glm-5.3-flashx': { efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
   'glm-5.2': { efforts: ['medium', 'high'], defaultEffort: 'medium' },
+  'glm-5.0': { efforts: ['medium'], defaultEffort: 'medium' },
+  'glm-5.0-turbo': { efforts: ['medium'], defaultEffort: 'medium' },
+  'glm-4.7': { efforts: ['medium'], defaultEffort: 'medium' },
   'glm-4.6v': { efforts: ['medium'], defaultEffort: 'medium' },
+  'minimax-m2.7': { efforts: ['medium'], defaultEffort: 'medium' },
   'minimax-m2.5': { efforts: ['medium'], defaultEffort: 'medium' },
+  'minimax-m3-pay': { efforts: ['medium'], defaultEffort: 'medium' },
   'minimax-m3.1-flash': { efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high' },
+  'kimi-k3-2': { efforts: ['medium'], defaultEffort: 'medium' },
   'kimi-k3-1': { efforts: ['medium'], defaultEffort: 'medium' },
   'kimi-k3.1-pro': { efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
   'kimi-k2.8-preview': { efforts: ['low', 'high', 'max'], defaultEffort: 'high' },
@@ -224,7 +231,8 @@ export const STATIC_MODELS = [
   mEntry({ id: 'cn:hy3', name: 'Hy3 限时免费 (CN)', description: '混元思考模型，增强推理能力', realm: 'cn', contextWindow: 200000, maxTokens: 32000, supportsReasoning: true, credits: 'x0.00', badge: '限时免费' }),
   mEntry({ id: 'cn:hunyuan-2.0-thinking', name: 'Hunyuan-2.0-Thinking (CN)', description: '混元 2.0 思考轻量模型', realm: 'cn', contextWindow: 128000, maxTokens: 16000, supportsReasoning: true, credits: 'x0.04' }),
   mEntry({ id: 'cn:hy3-x', name: 'Hy3-X (CN)', description: '混元思考增强版', realm: 'cn', contextWindow: 200000, maxTokens: 32000, supportsReasoning: true, supportedEfforts: ['low', 'high'], credits: 'x0.05' }),
-  mEntry({ id: 'cn:glm-5.3-flash', name: 'GLM-5.3-Flash (CN)', description: '原生多模态视觉模型', realm: 'cn', contextWindow: 1000000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.08' }),
+  mEntry({ id: 'cn:glm-5.3-flash', name: 'GLM-5.3-Flash (CN)', description: '原生多模态视觉模型', realm: 'cn', contextWindow: 1000000, maxTokens: 131072, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.08' }),
+  mEntry({ id: 'cn:glm-5.3-flashx', name: 'GLM-5.3-FlashX (CN)', description: '极速增强推理多模态模型', realm: 'cn', contextWindow: 1000000, maxTokens: 131072, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.14' }),
   mEntry({ id: 'cn:minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash (CN)', description: '极速编程与办公多模态', realm: 'cn', contextWindow: 200000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x0.08' }),
   mEntry({ id: 'cn:space-bunny', name: 'Space-Bunny (CN)', description: '极快编码匿名大模型，支持多模态', realm: 'cn', contextWindow: 200000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x0.08' }),
   mEntry({ id: 'cn:deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash (CN)', description: 'V4.1-Flash 最新版，1M 上下文，原生多模态', realm: 'cn', contextWindow: 1000000, maxTokens: 128000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.11' }),
@@ -243,7 +251,9 @@ export const STATIC_MODELS = [
   mEntry({ id: 'cn:glm-5.2', name: 'GLM-5.2 (CN)', description: '1M 上下文，夜间折扣模型', realm: 'cn', contextWindow: 1000000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, credits: 'x0.79', badge: '夜间折扣' }),
   mEntry({ id: 'cn:kimi-k3.1-pro', name: 'Kimi-K3.1-Pro (CN)', description: 'Kimi 3万亿参数全能升级版', realm: 'cn', contextWindow: 256000, maxTokens: 32000, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.97' }),
   mEntry({ id: 'cn:kimi-k3-1', name: 'Kimi-K3-1 (CN)', description: '复杂长程与前端开发专长', realm: 'cn', contextWindow: 200000, maxTokens: 32000, supportsReasoning: true, credits: 'x1.62' }),
-  // 视频大模型
+  // 生图与视频大模型
+  mEntry({ id: 'hunyuan-image-v3.0', name: 'Hunyuan Image 3.0 混元文生图', description: '混元文生图高清大模型 (/v1/images/generations)', realm: 'cn', contextWindow: 8192, maxTokens: 2048, supportsImages: false, rate: '生图', badge: '文生图', tags: ['text-to-image'] }),
+  mEntry({ id: 'hunyuan-image-v2.0-general-edit', name: 'Hunyuan Image 2.0 混元图生图/修图', description: '混元图片编辑与重绘大模型 (/v1/images/edits)', realm: 'cn', contextWindow: 8192, maxTokens: 2048, supportsImages: true, rate: '修图', badge: '图生图', tags: ['image-to-image'] }),
   mEntry({ id: 'kling-video-v3', name: 'Kling 3.0 可灵视频直出', description: '文生视频 / 图生视频大模型', realm: 'video', contextWindow: 8192, maxTokens: 2048, supportsImages: true, rate: '视频', badge: '可灵3.0' }),
   mEntry({ id: 'minimax-video-h3', name: 'MiniMax-H3 海螺视频直出', description: '海螺高清视频生成模型', realm: 'video', contextWindow: 8192, maxTokens: 2048, supportsImages: true, rate: '视频', badge: '海螺H3' })
 ];

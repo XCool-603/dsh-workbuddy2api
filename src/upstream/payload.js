@@ -347,6 +347,13 @@ export function translateMaxCompletionTokens(obj) {
  * DeepSeek 模型思维链与多轮 reasoning_content 兼容补全
  */
 export function applyDeepSeekThinking(obj, bareModel) {
+  const rawEff = String(obj.reasoning_effort || obj.reasoningEffort || '').trim().toLowerCase();
+  if (rawEff === 'none' || rawEff === 'disabled' || rawEff === 'off') {
+    obj.thinking = { type: 'disabled' };
+    delete obj.reasoning_effort;
+    delete obj.reasoningEffort;
+  }
+
   const isDeepSeek = bareModel.toLowerCase().startsWith('deepseek');
   if (!isDeepSeek) return;
 

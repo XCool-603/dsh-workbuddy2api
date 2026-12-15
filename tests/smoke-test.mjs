@@ -6,6 +6,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { AccountStore } from '../src/pool/account-store.js';
 import { ConfigStore } from '../src/config.js';
 import { Scheduler } from '../src/pool/scheduler.js';
@@ -179,7 +180,11 @@ console.log('10. 测试通道校验请求头与 11128 拦截防御...');
 const globalFake = { account: { uid: 'uid-global-1' }, auth: { realm: 'global', accessToken: 'tok' } };
 const chatHdrs = client.buildHeaders(globalFake, true, { conversationId: 'conv-abc' });
 assert.strictEqual(chatHdrs['X-CodeBuddy-Request'], '1');
-assert.ok(chatHdrs['User-Agent'].includes('WorkBuddy AI/5.5.4'));
+assert.ok(chatHdrs['User-Agent'].includes('WorkBuddy AI/5.11.3'));
+assert.ok(chatHdrs['User-Agent'].includes('CLI/2.176.0'));
+assert.strictEqual(chatHdrs['X-Client-Version'], '5.11.3');
+assert.strictEqual(chatHdrs['X-Product-Version'], '5.11.3');
+assert.strictEqual(chatHdrs['X-Agent-Intent'], 'conversation');
 assert.strictEqual(chatHdrs['X-Product'], 'WorkBuddy');
 assert.strictEqual(chatHdrs['X-Conversation-ID'], 'conv-abc');
 assert.strictEqual(chatHdrs['X-Domain'], 'www.workbuddy.ai');
@@ -209,7 +214,19 @@ assert.strictEqual(outbound.tool_choice, 'auto');
 assert.ok(Array.isArray(outbound.tools) && outbound.tools.length === 1);
 assert.strictEqual(outbound.max_tokens, 1000);
 assert.strictEqual(outbound.thinking?.type, 'enabled');
-console.log('   ✓ 官方通道校验头、工具透传与防 11128 拦截全部验证通过');
+
+const outboundDisabled = prepareOutboundPayload(
+  {
+    model: 'cn:deepseek-v4.1-flash',
+    reasoning_effort: 'none',
+    messages: [{ role: 'user', content: 'hi' }]
+  },
+  [{ role: 'user', content: 'hi' }],
+  { realm: 'cn', uid: 'uid-cn-1', bareModel: 'deepseek-v4.1-flash', conversationId: 'conv-none' }
+);
+assert.deepStrictEqual(outboundDisabled.thinking, { type: 'disabled' }, 'reasoning_effort=none 必须转为 thinking.type=disabled');
+assert.strictEqual(outboundDisabled.reasoning_effort, undefined, '转换后不应保留 reasoning_effort');
+console.log('   ✓ 官方通道校验头、工具透传、thinking 关闭与防 11128 拦截全部验证通过');
 
 loopback.stop();
 
@@ -941,7 +958,7 @@ console.log('   ✓ 开学季活动/抽奖、夜猫窗口、4项扩展成长任�
 
 // 25. 测试 WorkBuddy / VS Code .vsix OPC 包结构、内置网关拉起、Webview 通信桥与侧边栏脚本
 console.log('25. 测试 WorkBuddy / VS Code .vsix 安装包、内置网关自动拉起与 Webview 通信桥...');
-const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.6.vsix');
+const vsixPath = path.resolve('vscode-extension/workbuddy2api-gateway-1.3.7.vsix');
 assert.ok(fs.existsSync(vsixPath), '必须先生成 .vsix 扩展安装包');
 const vsixEntries = parseZipEntries(fs.readFileSync(vsixPath));
 const entryMap = new Map(vsixEntries.map((e) => [e.name, e.content]));
@@ -1234,4 +1251,126 @@ try {
 }
 console.log('   ✓ 分享免费额度、仅免费+设定模型白名单、/v1/models 过滤与 403 拦截测试全部通过');
 
-console.log('\n🎉 所有 26 项自动化全功能验证测试全部通过！');
+// 27. 测试 WorkBuddy 5.11.3 请求体 gzip 压缩与 /v1/images/(generations|edits) 端到端链路
+console.log('27. 测试大请求体 gzip 压缩与图像生成/编辑端点...');
+const tmpHome8 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-img-'));
+const cfg8 = new ConfigStore({ webPassword: 'admin-pw' }, { dshHome: tmpHome8 });
+const um8 = new UserManager({ configStore: cfg8, dshHome: tmpHome8 });
+const imgRestrictedUser = um8.createUser({
+  username: 'img_guest',
+  password: 'pw1234',
+  role: 'user',
+  modelScope: 'free_only',
+  allowedModels: []
+});
+const store8 = new AccountStore({ dshHome: tmpHome8, skipDiscovery: true });
+store8.upsert({
+  account: { uid: 'acc-cn-8', nickname: 'cn8' },
+  auth: { realm: 'cn', accessToken: 'tok-cn8', expiresAt: Math.floor(Date.now() / 1000) + 3600 },
+  credit: { remain: 100, total: 100, used: 0 }
+});
+const sched8 = new Scheduler(store8, { configStore: cfg8 });
+const ledger8 = new UsageLedger({ dshHome: tmpHome8 });
+const realClient8 = new UpstreamClient({ gzipMinBytes: 256 });
+const gw8 = new LoopbackGateway(sched8, realClient8, ledger8, { configStore: cfg8, userManager: um8, port: 0 });
+const p8 = await gw8.start();
+
+const origFetch8 = globalThis.fetch;
+let capturedChatEncoding = null;
+let capturedChatJson = null;
+let capturedImageCalls = [];
+globalThis.fetch = async (url, init = {}) => {
+  const urlStr = String(url);
+  if (urlStr.startsWith(`http://127.0.0.1:${p8}`)) {
+    return origFetch8(url, init);
+  }
+  const hdrs = init.headers || {};
+  if (urlStr.includes('/v2/chat/completions')) {
+    capturedChatEncoding = hdrs['Content-Encoding'] || hdrs['content-encoding'] || null;
+    const rawBuf = Buffer.isBuffer(init.body) ? init.body : Buffer.from(init.body || '');
+    const decoded = capturedChatEncoding === 'gzip' ? zlib.gunzipSync(rawBuf).toString('utf8') : rawBuf.toString('utf8');
+    capturedChatJson = JSON.parse(decoded);
+    return new Response('data: {"id":"1","choices":[{"delta":{"content":"gz-ok"}}]}\n\ndata: [DONE]\n\n', {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' }
+    });
+  }
+  if (urlStr.includes('/v2/images/generations') || urlStr.includes('/v2/images/edits')) {
+    capturedImageCalls.push({
+      url: urlStr,
+      contentType: hdrs['Content-Type'] || hdrs['content-type'] || '',
+      isFormData: typeof FormData !== 'undefined' && init.body instanceof FormData,
+      bodyText: typeof init.body === 'string' ? init.body : ''
+    });
+    return new Response(
+      JSON.stringify({
+        code: 0,
+        data: { created: 1700000000, data: [{ b64_json: 'aGVsbG8=', url: 'https://example.com/gen.png' }] }
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+  return origFetch8(url, init);
+};
+
+try {
+  // 27a. 验证大于 gzipMinBytes 的 chatStream 请求启用 Content-Encoding: gzip 且可解压
+  const bigPrompt = 'x'.repeat(512);
+  const gzRes = await realClient8.chatStream(store8.getAll()[0], {
+    model: 'glm-5.3-flashx',
+    stream: true,
+    messages: [{ role: 'user', content: bigPrompt }]
+  });
+  assert.strictEqual(gzRes.ok, true);
+  assert.strictEqual(capturedChatEncoding, 'gzip', '超过 gzipMinBytes 的请求必须启用 gzip 压缩');
+  assert.strictEqual(capturedChatJson?.messages?.[0]?.content, bigPrompt);
+
+  // 27b. 受限用户未授权图像模型调用 /v1/images/generations 应被拦截为 403
+  const denyImg = await origFetch8(`http://127.0.0.1:${p8}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${imgRestrictedUser.apiKey}` },
+    body: JSON.stringify({ model: 'hunyuan-image-v3.0', prompt: 'cyberpunk cat' })
+  });
+  assert.strictEqual(denyImg.status, 403, '受限用户未授权调用图像生成应返回 403');
+
+  // 27c. 管理员授权 hunyuan-image-* 后，JSON 生图与 multipart 改图均应成功并走通上游
+  um8.setUserPermissions('img_guest', {
+    modelScope: 'free_only',
+    allowedModels: ['hunyuan-image-v3.0', 'hunyuan-image-v2.0-general-edit']
+  });
+  const okGen = await origFetch8(`http://127.0.0.1:${p8}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${imgRestrictedUser.apiKey}` },
+    body: JSON.stringify({ model: 'hunyuan-image-v3.0', prompt: 'cyberpunk cat', size: '1024x1024' })
+  });
+  assert.strictEqual(okGen.status, 200, '授权后 /v1/images/generations 应成功');
+  const genJson = await okGen.json();
+  assert.strictEqual(genJson.data?.[0]?.b64_json, 'aGVsbG8=');
+
+  const editForm = new FormData();
+  editForm.set('model', 'hunyuan-image-v2.0-general-edit');
+  editForm.set('prompt', 'add sunglasses');
+  editForm.set('image', new Blob([Buffer.from('fake-png-bytes')], { type: 'image/png' }), 'cat.png');
+  const okEdit = await origFetch8(`http://127.0.0.1:${p8}/v1/images/edits`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${imgRestrictedUser.apiKey}` },
+    body: editForm
+  });
+  assert.strictEqual(okEdit.status, 200, '授权后 multipart /v1/images/edits 应成功');
+  const editJson = await okEdit.json();
+  assert.strictEqual(editJson.data?.[0]?.url, 'https://example.com/gen.png');
+
+  assert.strictEqual(capturedImageCalls.length, 2, '生图与改图应各透传 1 次上游调用');
+  assert.ok(capturedImageCalls[0].url.endsWith('/v2/images/generations'));
+  assert.ok(capturedImageCalls[1].url.endsWith('/v2/images/edits'));
+  const editUpstreamBody = JSON.parse(capturedImageCalls[1].bodyText || '{}');
+  assert.ok(String(editUpstreamBody.image || '').startsWith('data:image/png;base64,'), 'multipart 改图文件应自动编码为 data URI 透传上游');
+} finally {
+  globalThis.fetch = origFetch8;
+  gw8.stop();
+  sched8.stopAutoRoutines();
+  fs.rmSync(tmpHome8, { recursive: true, force: true });
+}
+console.log('   ✓ 大请求体 gzip 压缩与 /v1/images/(generations|edits) 端到端测试全部通过');
+
+console.log('\n🎉 所有 27 项自动化全功能验证测试全部通过！');

@@ -33,7 +33,7 @@ export async function performCheckin(account, fetchFn = fetch) {
         'X-CodeBuddy-Request': '1',
         'Origin': base,
         'Referer': `${base}/`,
-        'User-Agent': 'WorkBuddy/5.5.4'
+        'User-Agent': 'WorkBuddy/5.11.3'
       },
       body: JSON.stringify({})
     });

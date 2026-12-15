@@ -46,6 +46,7 @@ import {
 } from '../upstream/hint.js';
 import { checkIPWhitelist } from './ip-whitelist.js';
 import { matchesAllowedModelList, normalizeModelScope, stripModelRealmPrefix } from './auth-users.js';
+import { executeImageRequest } from '../upstream/images.js';
 
 const BUILTIN_ZERO_CREDIT_MODELS = new Set([
   'hy4free',
@@ -124,6 +125,17 @@ function isVideoModelId(modelId) {
     bare.endsWith('-video') ||
     bare.includes('video-v') ||
     bare.includes('video-h')
+  );
+}
+
+function isImageModelId(modelId) {
+  const bare = stripModelRealmPrefix(modelId).toLowerCase();
+  return (
+    bare.startsWith('hunyuan-image') ||
+    bare.startsWith('dall-e') ||
+    bare.startsWith('gpt-image') ||
+    bare.includes('image-edit') ||
+    bare.includes('text-to-image')
   );
 }
 
@@ -569,6 +581,7 @@ export class LoopbackGateway {
         supported_efforts: m.supportedEfforts || [],
         reasoning_supported_efforts: m.supportedEfforts || [],
         reasoning_default_effort: m.defaultEffort || '',
+        ...(typeof m.canDisableThinking === 'boolean' ? { can_disable_thinking: m.canDisableThinking } : {}),
         source: m.source
       };
     };
@@ -676,7 +689,7 @@ export class LoopbackGateway {
     if (!this._isFreeImplicitlyAllowed(user)) {
       return false;
     }
-    if (isVideoModelId(clean) || stripModelRealmPrefix(clean).toLowerCase() === 'dsh' || stripModelRealmPrefix(clean).toLowerCase() === 'deepseek-harness') {
+    if (isVideoModelId(clean) || isImageModelId(clean) || stripModelRealmPrefix(clean).toLowerCase() === 'dsh' || stripModelRealmPrefix(clean).toLowerCase() === 'deepseek-harness') {
       return false;
     }
     return this._isConcreteCandidateFree(clean, catalogMap);
@@ -701,7 +714,7 @@ export class LoopbackGateway {
       return true;
     }
     const bare = stripModelRealmPrefix(clean).toLowerCase();
-    if (isVideoModelId(clean) || bare === 'dsh' || bare === 'deepseek-harness') {
+    if (isVideoModelId(clean) || isImageModelId(clean) || bare === 'dsh' || bare === 'deepseek-harness') {
       return false;
     }
 
@@ -747,7 +760,7 @@ export class LoopbackGateway {
     if (!this._isUserRestricted(user)) return true;
     const id = String(entry?.id || '').trim();
     if (!id) return false;
-    if (isVideoModelId(id) || stripModelRealmPrefix(id).toLowerCase() === 'dsh') {
+    if (isVideoModelId(id) || isImageModelId(id) || stripModelRealmPrefix(id).toLowerCase() === 'dsh') {
       return matchesAllowedModelList(user.allowedModels, id);
     }
     if (entry?.owned_by === 'workbuddy2api-alias' || entry?.owned_by === 'workbuddy2api-route') {
@@ -1041,6 +1054,22 @@ export class LoopbackGateway {
           if (!body) return;
           const openaiPayload = responsesToChatPayload(body);
           await this.executeChatPipeline(req, res, openaiPayload, 'responses', body.model);
+          return;
+        }
+
+        // 9.5 OpenAI 文生图与图生图接口 (/v1/images/* & /v2/images/*)
+        if (
+          req.method === 'POST' &&
+          (pathname === '/v1/images/generations' || pathname === '/v2/images/generations')
+        ) {
+          await this.handleImageCreate(req, res, false);
+          return;
+        }
+        if (
+          req.method === 'POST' &&
+          (pathname === '/v1/images/edits' || pathname === '/v2/images/edits')
+        ) {
+          await this.handleImageCreate(req, res, true);
           return;
         }
 
@@ -1762,6 +1791,113 @@ export class LoopbackGateway {
     }
   }
 
+  /**
+   * 提交标准文生图 / 图生图请求 (POST /v1/images/generations & /v1/images/edits)
+   */
+  async handleImageCreate(req, res, isEdit = false) {
+    let body = {};
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('multipart/form-data')) {
+      try {
+        const fd = await new Request('http://localhost/upload', {
+          method: 'POST',
+          headers: req.headers,
+          body: req,
+          duplex: 'half'
+        }).formData();
+        body.model = String(fd.get('model') || '').trim();
+        body.prompt = String(fd.get('prompt') || '');
+        body.size = String(fd.get('size') || '').trim();
+        if (fd.get('n')) body.n = Number(fd.get('n')) || 1;
+        if (fd.get('response_format')) body.response_format = String(fd.get('response_format'));
+        if (fd.get('quality')) body.quality = String(fd.get('quality'));
+        if (fd.get('style')) body.style = String(fd.get('style'));
+        if (fd.get('background')) body.background = String(fd.get('background'));
+        if (fd.get('input_fidelity')) body.input_fidelity = String(fd.get('input_fidelity'));
+        const imgs = [];
+        for (const field of ['image', 'image[]']) {
+          for (const val of fd.getAll(field)) {
+            if (typeof val === 'string' && val.trim()) {
+              imgs.push(val.trim());
+            } else if (val && typeof val.arrayBuffer === 'function') {
+              const buf = Buffer.from(await val.arrayBuffer());
+              if (buf.length > 0) {
+                const mime = (val.type && val.type.startsWith('image/')) ? val.type : 'image/png';
+                imgs.push(`data:${mime};base64,${buf.toString('base64')}`);
+              }
+            }
+          }
+        }
+        if (imgs.length > 0) body.image = imgs;
+      } catch (e) {
+        sendJson(res, 400, { error: { message: `Invalid multipart form data: ${e.message}`, type: 'invalid_request_error' } });
+        return;
+      }
+    } else {
+      body = await readJsonBody(req, res);
+      if (!body) return;
+    }
+
+    if (!String(body.prompt || '').trim()) {
+      sendJson(res, 400, { error: { message: 'prompt is required', type: 'invalid_request_error' } });
+      return;
+    }
+
+    const defaultModel = isEdit ? 'hunyuan-image-v2.0-general-edit' : 'hunyuan-image-v3.0';
+    const rawModel = String(body.model || defaultModel).trim() || defaultModel;
+    const bareModel = stripModelRealmPrefix(rawModel);
+
+    const reqUser = req._wbUser || null;
+    if (this._isUserRestricted(reqUser)) {
+      const allowed =
+        matchesAllowedModelList(reqUser.allowedModels, rawModel) ||
+        matchesAllowedModelList(reqUser.allowedModels, bareModel) ||
+        matchesAllowedModelList(reqUser.allowedModels, `cn:${bareModel}`);
+      if (!allowed) {
+        sendJson(res, 403, {
+          error: {
+            message: `Model "${rawModel}" is not allowed for this API key (only permitted models are allowed)`,
+            type: 'model_not_allowed',
+            code: 'model_not_allowed'
+          }
+        });
+        return;
+      }
+    }
+
+    const resolved = this.resolveModel(rawModel);
+    try {
+      const execution = await this.scheduler.executeWithFailover(resolved, async (account) => {
+        const imgRes = await executeImageRequest(this.client, account, { ...body, model: bareModel }, isEdit);
+        if (!imgRes.ok) return imgRes;
+        return { ok: true, data: imgRes };
+      });
+      try {
+        const upRes = execution.data;
+        const credit = Number(upRes?.usage?.credit || 0);
+        if (credit > 0) {
+          this.scheduler.deductAccountCredits(execution.account.account.uid, credit);
+          if (this.userManager && reqUser) {
+            this.userManager.deductUserCredit(reqUser, credit);
+          }
+        }
+        sendJson(res, 200, {
+          created: upRes.created || Math.floor(Date.now() / 1000),
+          data: upRes.data || [],
+          ...(upRes.usage ? { usage: upRes.usage } : {})
+        });
+      } finally {
+        execution.release();
+      }
+    } catch (err) {
+      const status = err.statusCode || 502;
+      sendJson(res, status, { error: { message: err.message, type: err.code || 'api_error' } });
+    }
+  }
+
+  /**
+   * 停止网关服务
+   */
   stop() {
     if (this.server) {
       try { this.server.closeAllConnections?.(); } catch (_) {}
