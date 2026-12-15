@@ -1579,4 +1579,42 @@ gw10.stop();
 fs.rmSync(tmpHome10, { recursive: true, force: true });
 console.log('   ✓ 白嫖防跨区漏出与过期积分 FIFO / 长窗排序 / 幽灵包过滤测试全部通过');
 
-console.log('\n🎉 所有 29 项自动化全功能验证测试全部通过！');
+// 30. 测试包含 data/users.json / settings.json / state.json 的官方 ZIP 备份导入不产生伪账号
+console.log('30. 测试含元数据 JSON 的官方 ZIP 备份导入过滤...');
+const goStyleBackupZip = buildZipBuffer([
+  {
+    name: 'workbuddy-cn-personal-u1.json',
+    content: JSON.stringify({
+      account: { uid: 'u1-real', provider: 'personal' },
+      auth: { realm: 'cn', domain: 'www.codebuddy.cn', accessToken: 'eyRealTok1', refreshToken: 'refRealTok1' },
+      owner: 'public'
+    }, null, 2)
+  },
+  {
+    name: 'data/users.json',
+    content: JSON.stringify({
+      allow_register: false,
+      users: [{ id: 'share_1', username: 'alice', role: 'user', api_key: 'sk-wb2a-test' }]
+    }, null, 2)
+  },
+  {
+    name: 'data/settings.json',
+    content: JSON.stringify({ api_key: 'sk-admin', web_password: 'hash' }, null, 2)
+  },
+  {
+    name: 'data/state.json',
+    content: JSON.stringify({ accounts: { 'u1-real': { credits: 100, cooling: false } } }, null, 2)
+  },
+  {
+    name: '__MACOSX/._workbuddy-cn-personal-u1.json',
+    content: 'junk'
+  }
+]);
+const cleanBackupCands = extractAccountCandidates(goStyleBackupZip, 'global');
+assert.strictEqual(cleanBackupCands.length, 1, '不得把 data/users.json / settings.json / state.json 拆解为伪账号');
+assert.strictEqual(cleanBackupCands[0].account.uid, 'u1-real');
+assert.strictEqual(cleanBackupCands[0].auth.realm, 'cn');
+assert.strictEqual(extractAccountCandidates('{\n  "allow_register": false,\n  "users": [{"username": "alice"}]\n}', 'global').length, 0, '非凭证 JSON 不得跌落逐行冒号切分');
+console.log('   ✓ 官方 ZIP 备份元数据过滤与 JSON 防误判测试全部通过');
+
+console.log('\n🎉 所有 30 项自动化全功能验证测试全部通过！');

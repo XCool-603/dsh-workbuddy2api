@@ -238,6 +238,26 @@ export function normalizeAccountObject(raw, defaultRealm = 'global') {
   };
 }
 
+function isIgnoredBackupEntry(entryName) {
+  const norm = String(entryName || '').replace(/\\/g, '/').trim();
+  if (!norm || norm.endsWith('/')) return true;
+  const low = norm.toLowerCase();
+  const baseName = low.split('/').pop() || '';
+  if (!baseName || baseName.startsWith('.') || low.includes('__macosx/')) return true;
+  if (low.startsWith('data/')) return true;
+  if (
+    baseName === 'users.json' ||
+    baseName === 'settings.json' ||
+    baseName === 'state.json' ||
+    baseName === 'usage.json' ||
+    baseName === 'package.json' ||
+    baseName === 'package-lock.json'
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 从任意文本或 ZIP 缓冲区解析出全部候选账号对象
  */
@@ -249,6 +269,7 @@ export function extractAccountCandidates(input, defaultRealm = 'global') {
   if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
     const zipEntries = parseZipEntries(buf);
     for (const entry of zipEntries) {
+      if (isIgnoredBackupEntry(entry.name)) continue;
       const low = entry.name.toLowerCase();
       if (low.endsWith('.json') || low.endsWith('.txt') || low.endsWith('.info')) {
         const subRealm = low.includes('cn') ? 'cn' : low.includes('global') ? 'global' : defaultRealm;
@@ -284,11 +305,12 @@ export function extractAccountCandidates(input, defaultRealm = 'global') {
     return false;
   };
 
-  // 2. 尝试整体 JSON 解析（数组、包装对象或单对象）
+  // 2. 尝试整体 JSON 解析（数组、包装对象或单对象）；合法的单个 JSON 文档不再跌落逐行冒号切分，避免非账号 JSON 被误判
   if (clean.startsWith('[') || clean.startsWith('{')) {
     try {
       const parsed = JSON.parse(clean);
-      if (extractFromValue(parsed)) return candidates;
+      extractFromValue(parsed);
+      return candidates;
     } catch (_) {}
   }
 
@@ -300,8 +322,20 @@ export function extractAccountCandidates(input, defaultRealm = 'global') {
     if (line.startsWith('{') || line.startsWith('[')) {
       try {
         const obj = JSON.parse(line);
-        if (extractFromValue(obj)) continue;
+        extractFromValue(obj);
       } catch (_) {}
+      continue;
+    }
+
+    // 跳过散落 JSON 结构行或带双引号键名的 JSON 属性行（如 "username": "alice",）
+    if (
+      line === '}' ||
+      line === '},' ||
+      line === ']' ||
+      line === '],' ||
+      /^"[^"]+"\s*:/.test(line)
+    ) {
+      continue;
     }
 
     // 分隔符格式：---- / | / : / 逗号
@@ -337,39 +371,60 @@ export function extractAccountCandidates(input, defaultRealm = 'global') {
   return candidates;
 }
 
+async function verifyOneCandidate(cand, store, client) {
+  try {
+    const existed = Boolean(store.get(cand.account.uid));
+    let verified = false;
+    if (cand.auth.refreshToken) {
+      try {
+        await client.refreshToken(cand);
+        verified = true;
+      } catch (_) {}
+    }
+    if (!verified) {
+      await client.fetchBalance(cand);
+    }
+    store.upsert(cand);
+    return {
+      existed,
+      ok: true,
+      entry: { uid: cand.account.uid, nickname: cand.account.nickname, realm: cand.auth.realm, ok: true }
+    };
+  } catch (err) {
+    return {
+      existed: false,
+      ok: false,
+      entry: { uid: cand.account.uid, nickname: cand.account.nickname, realm: cand.auth.realm, ok: false, error: err.message }
+    };
+  }
+}
+
 /**
- * 批量验证并导入账号进池
+ * 批量验证并导入账号进池（按固定并发度加速校验，避免多号串行长时间无响应）
  */
 export async function batchImportAccounts(input, store, client, defaultRealm = 'global') {
   const candidates = extractAccountCandidates(input, defaultRealm);
-  const results = [];
+  const results = new Array(candidates.length);
   let imported = 0;
   let updated = 0;
   let failed = 0;
 
-  for (const cand of candidates) {
-    try {
-      const existed = Boolean(store.get(cand.account.uid));
-      // 验证连通性（先尝试 refreshToken，若无或失败再试 fetchBalance）
-      let verified = false;
-      if (cand.auth.refreshToken) {
-        try {
-          await client.refreshToken(cand);
-          verified = true;
-        } catch (_) {}
+  const workerCount = Math.min(5, Math.max(1, candidates.length));
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < candidates.length) {
+      const idx = cursor++;
+      const outcome = await verifyOneCandidate(candidates[idx], store, client);
+      results[idx] = outcome.entry;
+      if (outcome.ok) {
+        if (outcome.existed) updated++;
+        else imported++;
+      } else {
+        failed++;
       }
-      if (!verified) {
-        await client.fetchBalance(cand);
-      }
-      store.upsert(cand);
-      if (existed) updated++;
-      else imported++;
-      results.push({ uid: cand.account.uid, nickname: cand.account.nickname, realm: cand.auth.realm, ok: true });
-    } catch (err) {
-      failed++;
-      results.push({ uid: cand.account.uid, nickname: cand.account.nickname, ok: false, error: err.message });
     }
-  }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
   return {
     ok: true,

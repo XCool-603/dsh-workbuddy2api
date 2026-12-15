@@ -752,7 +752,7 @@ export function renderConsoleHtml(opts = {}) {
       </div>
       <div class="form-field" style="margin-bottom:10px"><label>上传 .zip / .json / .txt 文件:</label><input type="file" id="importFileInput" accept=".zip,.json,.txt,.info" /></div>
       <div class="form-field" style="margin-bottom:12px"><label>或直接粘贴文本:</label><textarea id="importTextarea" rows="7" placeholder="accessToken----refreshToken 或 JSON"></textarea></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn btn-green" onclick="submitImport()">🚀 验证连通并导入</button></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px"><button id="importSubmitBtn" class="btn btn-green" onclick="submitImport()">🚀 验证连通并导入</button></div>
       <div id="importResultBox" class="hidden" style="margin-top:12px"></div>
     </div>
   </div>
@@ -1142,33 +1142,66 @@ export function renderConsoleHtml(opts = {}) {
     async function submitImport() {
       const realm = document.getElementById('importRealm').value;
       const fileEl = document.getElementById('importFileInput');
-      let payload = { defaultRealm: realm, content: document.getElementById('importTextarea').value };
-      if (fileEl.files && fileEl.files[0]) {
-        const bytes = new Uint8Array(await fileEl.files[0].arrayBuffer());
-        let bin = ''; for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        payload = { defaultRealm: realm, base64Zip: btoa(bin) };
-      }
-      const res = await api('/accounts/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const textEl = document.getElementById('importTextarea');
+      const btn = document.getElementById('importSubmitBtn');
       const box = document.getElementById('importResultBox');
-      const items = res.details || res.results || res.items || [];
-      const rowsHtml = items.slice(0, 30).map(it =>
-        '<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #e2e8f0;font-size:11px">' +
-          '<span><strong>' + escapeHtml(it.nickname || it.uid || '未命名') + '</strong> · ' + escapeHtml(it.realm || realm) + '</span>' +
-          '<span class="tag ' + (it.ok !== false ? 'tag-cn' : 'tag-err') + '">' + escapeHtml(it.status || (it.ok !== false ? '成功' : (it.error || '失败'))) + '</span>' +
-        '</div>'
-      ).join('');
-      box.innerHTML =
-        '<div style="padding:10px;border-radius:8px;background:#f8fafc;border:1px solid #dbe5f1">' +
-          '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:' + (rowsHtml ? '8px' : '0') + '">' +
-            '<span class="tag tag-cn">✅ 新增 ' + (res.imported || 0) + ' 个</span>' +
-            '<span class="tag tag-global">🔄 更新 ' + (res.updated || 0) + ' 个</span>' +
-            '<span class="tag ' + ((res.failed || 0) > 0 ? 'tag-err' : 'tag-cn') + '">❌ 失败 ' + (res.failed || 0) + ' 个</span>' +
-            (res.error ? '<span style="font-size:11px;color:var(--magenta)">' + escapeHtml(res.error) + '</span>' : (!res.total ? '<span style="font-size:11px;color:var(--amber)">未识别到有效账号，请检查粘贴格式</span>' : '')) +
-          '</div>' +
-          rowsHtml +
-        '</div>';
+      const hasFile = Boolean(fileEl.files && fileEl.files[0]);
+      const rawText = (textEl.value || '').trim();
+      if (!hasFile && !rawText) {
+        box.innerHTML = '<div style="padding:10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;font-size:12px;color:#b91c1c">请先选择 .zip / .json / .txt 文件，或粘贴账号凭证文本</div>';
+        box.classList.remove('hidden');
+        return;
+      }
+
+      const oldBtnText = btn ? btn.textContent : '🚀 验证连通并导入';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ 正在解析并校验连通...';
+      }
+      box.innerHTML = '<div style="padding:10px;border-radius:8px;background:#f8fafc;border:1px solid #dbe5f1;font-size:12px;color:#475569">⏳ 正在上传并逐个验证账号有效性，请稍候...</div>';
       box.classList.remove('hidden');
-      toast('导入完成: 新增 ' + (res.imported || 0) + ' / 更新 ' + (res.updated || 0) + ' / 失败 ' + (res.failed || 0)); loadStatus(true);
+
+      try {
+        let payload = { defaultRealm: realm, content: rawText };
+        if (hasFile) {
+          const bytes = new Uint8Array(await fileEl.files[0].arrayBuffer());
+          let bin = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          payload = { defaultRealm: realm, base64Zip: btoa(bin) };
+        }
+        const res = await api('/accounts/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        const items = res.details || res.results || res.items || [];
+        const rowsHtml = items.slice(0, 30).map(it =>
+          '<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #e2e8f0;font-size:11px">' +
+            '<span><strong>' + escapeHtml(it.nickname || it.uid || '未命名') + '</strong> · ' + escapeHtml(it.realm || realm) + '</span>' +
+            '<span class="tag ' + (it.ok !== false ? 'tag-cn' : 'tag-err') + '">' + escapeHtml(it.status || (it.ok !== false ? '成功' : (it.error || '失败'))) + '</span>' +
+          '</div>'
+        ).join('');
+        box.innerHTML =
+          '<div style="padding:10px;border-radius:8px;background:#f8fafc;border:1px solid #dbe5f1">' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:' + (rowsHtml ? '8px' : '0') + '">' +
+              '<span class="tag tag-cn">✅ 新增 ' + (res.imported || 0) + ' 个</span>' +
+              '<span class="tag tag-global">🔄 更新 ' + (res.updated || 0) + ' 个</span>' +
+              '<span class="tag ' + ((res.failed || 0) > 0 ? 'tag-err' : 'tag-cn') + '">❌ 失败 ' + (res.failed || 0) + ' 个</span>' +
+              (res.error ? '<span style="font-size:11px;color:var(--magenta)">' + escapeHtml(res.error) + '</span>' : (!res.total ? '<span style="font-size:11px;color:var(--amber)">未识别到有效账号，请检查文件或粘贴格式</span>' : '')) +
+            '</div>' +
+            rowsHtml +
+          '</div>';
+        box.classList.remove('hidden');
+        toast('导入完成: 新增 ' + (res.imported || 0) + ' / 更新 ' + (res.updated || 0) + ' / 失败 ' + (res.failed || 0));
+        loadStatus(true);
+      } catch (err) {
+        box.innerHTML = '<div style="padding:10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;font-size:12px;color:#b91c1c">❌ 导入请求失败: ' + escapeHtml(err?.message || String(err)) + '</div>';
+        box.classList.remove('hidden');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = oldBtnText;
+        }
+      }
     }
     function exportZip() {
       if (typeof window.__wb2aExportZip === 'function') window.__wb2aExportZip();

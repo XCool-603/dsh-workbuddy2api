@@ -32,6 +32,7 @@ export function SettingsCard({ t }) {
   const [importRealm, setImportRealm] = useState('global');
   const [importContent, setImportContent] = useState('');
   const [importFileBuf, setImportFileBuf] = useState(null);
+  const [importFileName, setImportFileName] = useState('');
   const [importResult, setImportResult] = useState(null);
 
   // OAuth 弹窗
@@ -423,13 +424,20 @@ export function SettingsCard({ t }) {
     const file = e.target.files?.[0];
     if (!file) {
       setImportFileBuf(null);
+      setImportFileName('');
       return;
     }
     const buf = new Uint8Array(await file.arrayBuffer());
     setImportFileBuf(buf);
+    setImportFileName(`${file.name} (${(file.size / 1024).toFixed(1)} KB)`);
+    setImportResult(null);
   };
 
   const handleSubmitImport = async () => {
+    if (!importFileBuf && !String(importContent || '').trim()) {
+      setImportResult({ ok: false, imported: 0, updated: 0, failed: 0, total: 0, error: '请先选择 .zip/.json/.txt 文件，或粘贴凭证文本' });
+      return;
+    }
     setLoading(true);
     setImportResult(null);
     try {
@@ -441,13 +449,20 @@ export function SettingsCard({ t }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({ ok: false, error: `服务返回异常 (${res.status})` }));
+      if (!res.ok && !data.error) {
+        data.error = `导入接口返回 HTTP ${res.status}`;
+      }
       setImportResult(data);
-      setActionMsg(`📥 导入完成: 新增 ${data.imported || 0} / 更新 ${data.updated || 0} / 失败 ${data.failed || 0}`);
+      const summary = `📥 导入完成: 新增 ${data.imported || 0} / 更新 ${data.updated || 0} / 失败 ${data.failed || 0}`;
+      setActionMsg(summary);
+      showToast(summary);
       await fetchStatus(true);
       notifyBalanceUpdate();
     } catch (e) {
-      setActionMsg(`❌ 批量导入失败: ${e.message}`);
+      const errMsg = e?.message || String(e);
+      setImportResult({ ok: false, imported: 0, updated: 0, failed: 0, total: 0, error: `导入失败: ${errMsg}` });
+      setActionMsg(`❌ 批量导入失败: ${errMsg}`);
     } finally {
       setLoading(false);
     }
@@ -2474,6 +2489,9 @@ export function SettingsCard({ t }) {
             <div style={{ marginBottom: 8 }}>
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>选择 .zip 备份包 / .json / .txt 文件:</div>
               <input type="file" accept=".zip,.json,.txt,.info" onChange={handleImportFileChange} />
+              {importFileName && (
+                <div style={{ fontSize: 11, color: '#0284c7', marginTop: 4 }}>已选文件: {importFileName}</div>
+              )}
             </div>
             <div style={{ marginBottom: 10 }}>
               <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>或直接粘贴文本（支持 JSON / 注释 / access----refresh）:</div>
@@ -2486,7 +2504,7 @@ export function SettingsCard({ t }) {
               />
             </div>
             <button className="wb2a-btn wb2a-btn-success" onClick={handleSubmitImport} disabled={loading}>
-              🚀 开始验证并批量入池
+              {loading ? '⏳ 正在解析并校验连通，请稍候...' : '🚀 开始验证并批量入池'}
             </button>
             {importResult && (
               <div style={{ marginTop: 10, padding: 10, background: '#f8fafc', border: '1px solid #dbe5f1', borderRadius: 8, maxHeight: 180, overflowY: 'auto' }}>
