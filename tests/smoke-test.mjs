@@ -13,7 +13,12 @@ import { Scheduler } from '../src/pool/scheduler.js';
 import { UpstreamClient } from '../src/upstream/client.js';
 import { UsageLedger } from '../src/pool/ledger.js';
 import { LoopbackGateway } from '../src/server/loopback.js';
-import { registerWebRoutes } from '../src/server/web-routes.js';
+import {
+  registerWebRoutes,
+  compareSemver,
+  parseLatestReleaseFromAtom,
+  fetchLatestReleaseInfo
+} from '../src/server/web-routes.js';
 import { createSSELinePump } from '../src/server/sse.js';
 import { anthropicToOpenAI, openAIToAnthropicResponse } from '../src/server/messages.js';
 import { responsesToChatPayload, chatCompletionToResponseObject } from '../src/server/responses.js';
@@ -1735,4 +1740,60 @@ try {
 }
 console.log('   ✓ 免费耗尽后回落收费/国内路线与全周期过期时间排序测试全部通过');
 
-console.log('\n🎉 所有 32 项自动化全功能验证测试全部通过！');
+// 33. 测试 GitHub Releases 多镜像 + Atom 回退更新检测与 Semver 比较
+console.log('33. 测试 GitHub 版本检测多镜像 + Atom 回退与 Semver 比较...');
+assert.strictEqual(compareSemver('v1.3.13', '1.3.12'), 1, '1.3.13 必须大于 1.3.12');
+assert.strictEqual(compareSemver('v1.3.2', 'v1.3.12'), -1, '1.3.2 必须小于 1.3.12');
+assert.strictEqual(compareSemver('v1.3.13', 'v1.3.13-rc.1'), 1, '正式版必须大于 prerelease');
+
+const sampleAtomXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-12-18T03:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/XCool-603/dsh-workbuddy2api/releases/tag/v1.3.12"/>
+    <title>v1.3.12</title>
+  </entry>
+  <entry>
+    <updated>2026-12-18T06:30:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/XCool-603/dsh-workbuddy2api/releases/tag/v1.3.13"/>
+    <title>v1.3.13</title>
+  </entry>
+</feed>`;
+const parsedAtom = parseLatestReleaseFromAtom(sampleAtomXml, 'XCool-603/dsh-workbuddy2api');
+assert.strictEqual(parsedAtom.latestVersion, 'v1.3.13', 'Atom 解析必须选出最大语义版本号');
+
+let apiAttempts = 0;
+let atomMirrorHits = 0;
+const updateCheckRes = await fetchLatestReleaseInfo({
+  currentVersion: '1.3.12',
+  mirrors: ['', 'https://mirror.example/'],
+  fetchImpl: async (url) => {
+    const s = String(url);
+    if (s.includes('api.github.com')) {
+      apiAttempts++;
+      if (!s.startsWith('https://mirror.example/')) {
+        throw new Error('TLS handshake timeout');
+      }
+      return { ok: false, status: 403, async json() { return {}; } };
+    }
+    if (s.startsWith('https://mirror.example/') && s.endsWith('/releases.atom')) {
+      atomMirrorHits++;
+      return { ok: true, status: 200, async text() { return sampleAtomXml; } };
+    }
+    return { ok: false, status: 502, async text() { return ''; } };
+  }
+});
+assert.strictEqual(updateCheckRes.ok, true, 'API 失败后必须成功回退至镜像 Atom 源');
+assert.strictEqual(updateCheckRes.latestVersion, 'v1.3.13');
+assert.strictEqual(updateCheckRes.hasUpdate, true, '1.3.12 检查到 v1.3.13 必须标记 hasUpdate=true');
+assert.ok(apiAttempts >= 1 && atomMirrorHits === 1, '必须按先 API 后镜像 Atom 链路探测');
+
+const olderCheckRes = await fetchLatestReleaseInfo({
+  currentVersion: '1.3.14',
+  mirrors: ['https://mirror.example/'],
+  fetchImpl: async () => ({ ok: true, status: 200, async text() { return sampleAtomXml; } })
+});
+assert.strictEqual(olderCheckRes.hasUpdate, false, '本地版本高于远端时不得误报有新版本');
+console.log('   ✓ GitHub 版本检测多镜像 + Atom 回退与 Semver 比较测试全部通过');
+
+console.log('\n🎉 所有 33 项自动化全功能验证测试全部通过！');

@@ -2323,8 +2323,10 @@ export function SettingsCard({ t }) {
               </div>
             )}
             {updateInfo && (
-              <div style={{ fontSize: 11, color: '#475569', marginBottom: 4 }}>
-                当前 v{updateInfo.currentVersion} · 最新 {updateInfo.latestVersion || '-'} {updateInfo.hasUpdate ? '⚠️ 有新版本可用' : '✅ 已是最新'}
+              <div style={{ fontSize: 11, color: updateInfo.ok === false ? '#dc2626' : '#475569', marginBottom: 4 }}>
+                {updateInfo.ok === false
+                  ? `❌ ${updateInfo.error || '检查更新失败'}（当前 v${updateInfo.currentVersion}）`
+                  : <>当前 v{updateInfo.currentVersion} · 最新 {updateInfo.latestVersion || '-'} {updateInfo.hasUpdate ? '⚠️ 有新版本可用' : '✅ 已是最新'}</>}
               </div>
             )}
           </div>

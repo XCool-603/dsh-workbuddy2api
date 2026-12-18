@@ -110,6 +110,183 @@ function accumulateSummary(bucket, acc, bal, coolingDown) {
   }
 }
 
+const DEFAULT_UPDATE_MIRRORS = [
+  '',
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://ghproxy.net/',
+  'https://edgeone.gh-proxy.com/'
+];
+
+export function getUpdateMirrors(env = process.env) {
+  const custom = String(env?.GH_PROXY || env?.UPDATE_MIRROR || '').trim();
+  if (!custom) return [...DEFAULT_UPDATE_MIRRORS];
+  const normalized = custom.endsWith('/') ? custom : `${custom}/`;
+  return [normalized, ...DEFAULT_UPDATE_MIRRORS.filter((m) => m !== normalized)];
+}
+
+function parseSemverTuple(ver) {
+  let raw = String(ver || '').trim().replace(/^v/i, '');
+  if (!raw) return null;
+  const plusIdx = raw.indexOf('+');
+  if (plusIdx >= 0) raw = raw.slice(0, plusIdx);
+  let pre = '';
+  const dashIdx = raw.indexOf('-');
+  if (dashIdx >= 0) {
+    pre = raw.slice(dashIdx + 1);
+    raw = raw.slice(0, dashIdx);
+  }
+  const parts = raw.split('.').map((p) => Number(p.trim()));
+  if (parts.length === 0 || parts.length > 4 || parts.some((n) => !Number.isInteger(n) || n < 0)) {
+    return null;
+  }
+  return { major: parts[0] || 0, minor: parts[1] || 0, patch: parts[2] || 0, pre };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) {
+    const na = String(a || '').trim().replace(/^v/i, '');
+    const nb = String(b || '').trim().replace(/^v/i, '');
+    if (na === nb) return 0;
+    return na > nb ? 1 : -1;
+  }
+  for (const k of ['major', 'minor', 'patch']) {
+    if (pa[k] !== pb[k]) return pa[k] > pb[k] ? 1 : -1;
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre > pb.pre ? 1 : -1;
+}
+
+export function parseLatestReleaseFromAtom(xml, githubRepo = GITHUB_REPO) {
+  const text = String(xml || '');
+  const entryRegex = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let best = null;
+  let match;
+  while ((match = entryRegex.exec(text)) !== null) {
+    const block = match[1];
+    const linkMatch = block.match(/href=["']([^"']*\/releases\/tag\/([^"'/#?]+))["']/i);
+    const titleMatch = block.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const updatedMatch = block.match(/<updated[^>]*>([\s\S]*?)<\/updated>/i);
+    let tag = linkMatch ? linkMatch[2].trim() : '';
+    const title = titleMatch ? titleMatch[1].trim() : tag;
+    if (!tag && title && parseSemverTuple(title)) {
+      tag = /^v/i.test(title) ? title : `v${title}`;
+    }
+    if (!tag) continue;
+    if (!best || compareSemver(tag, best.latestVersion) > 0) {
+      best = {
+        latestVersion: tag,
+        releaseTitle: title || tag,
+        releaseNotes: '已通过 Release 订阅镜像源检测到最新版本。',
+        releaseUrl: linkMatch ? linkMatch[1].trim() : `https://github.com/${githubRepo}/releases/tag/${tag}`,
+        publishedAt: updatedMatch ? updatedMatch[1].trim() : ''
+      };
+    }
+  }
+  if (!best) {
+    throw new Error('Atom feed 中未包含有效 Release 标签');
+  }
+  return best;
+}
+
+export async function fetchLatestReleaseInfo({
+  githubRepo = GITHUB_REPO,
+  currentVersion = SERVICE_VERSION,
+  fetchImpl = fetch,
+  mirrors = getUpdateMirrors(),
+  apiUrl = `https://api.github.com/repos/${githubRepo}/releases/latest`,
+  tagsUrl = `https://api.github.com/repos/${githubRepo}/tags?per_page=1`,
+  atomUrl = `https://github.com/${githubRepo}/releases.atom`,
+  timeoutMs = 5000
+} = {}) {
+  const errs = [];
+  let directNetFailed = false;
+  const headersApi = { Accept: 'application/vnd.github.v3+json', 'User-Agent': 'dsh-workbuddy2api-updater' };
+  const headersAtom = { Accept: 'application/atom+xml, application/xml, text/xml', 'User-Agent': 'dsh-workbuddy2api-updater' };
+
+  for (const prefix of mirrors) {
+    if (prefix.includes('ghfast.top') || prefix.includes('ghproxy.net') || prefix.includes('edgeone.gh-proxy.com')) {
+      continue;
+    }
+    const target = prefix ? `${prefix}${apiUrl}` : apiUrl;
+    const label = prefix ? `API 镜像 (${prefix})` : 'GitHub API 直连';
+    try {
+      const apiRes = await fetchImpl(target, { headers: headersApi, signal: AbortSignal.timeout(timeoutMs) });
+      if (apiRes.status === 404) {
+        const tagTarget = prefix ? `${prefix}${tagsUrl}` : tagsUrl;
+        const tagsRes = await fetchImpl(tagTarget, { headers: headersApi, signal: AbortSignal.timeout(timeoutMs) });
+        const tags = await tagsRes.json().catch(() => []);
+        const latestTag = Array.isArray(tags) && tags[0]?.name ? tags[0].name : `v${currentVersion}`;
+        return {
+          ok: true,
+          currentVersion,
+          latestVersion: latestTag,
+          hasUpdate: compareSemver(latestTag, currentVersion) > 0,
+          repoUrl: `https://github.com/${githubRepo}`,
+          releaseNotes: '当前仓库暂无正式 Release，已读取最新 Git Tag。'
+        };
+      }
+      if (!apiRes.ok) {
+        errs.push(`${label}: HTTP ${apiRes.status}`);
+        continue;
+      }
+      const rel = await apiRes.json();
+      const latestVersion = String(rel?.tag_name || '').trim();
+      if (!latestVersion) {
+        errs.push(`${label}: 缺少 tag_name`);
+        continue;
+      }
+      return {
+        ok: true,
+        currentVersion,
+        latestVersion,
+        hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
+        releaseTitle: rel.name || latestVersion,
+        releaseNotes: rel.body || '',
+        releaseUrl: rel.html_url || `https://github.com/${githubRepo}/releases`,
+        publishedAt: rel.published_at || ''
+      };
+    } catch (err) {
+      if (!prefix) directNetFailed = true;
+      errs.push(`${label}: ${err?.message || String(err)}`);
+    }
+  }
+
+  for (const prefix of mirrors) {
+    if (!prefix && directNetFailed) continue;
+    const target = prefix ? `${prefix}${atomUrl}` : atomUrl;
+    const label = prefix ? `Atom 镜像 (${prefix})` : 'Releases Atom 直连';
+    try {
+      const atomRes = await fetchImpl(target, { headers: headersAtom, signal: AbortSignal.timeout(timeoutMs) });
+      if (!atomRes.ok) {
+        errs.push(`${label}: HTTP ${atomRes.status}`);
+        continue;
+      }
+      const xml = await atomRes.text();
+      const parsed = parseLatestReleaseFromAtom(xml, githubRepo);
+      return {
+        ok: true,
+        currentVersion,
+        ...parsed,
+        hasUpdate: compareSemver(parsed.latestVersion, currentVersion) > 0
+      };
+    } catch (err) {
+      errs.push(`${label}: ${err?.message || String(err)}`);
+    }
+  }
+
+  return {
+    ok: false,
+    currentVersion,
+    repoUrl: `https://github.com/${githubRepo}`,
+    error: `检查更新失败: ${errs.join('; ')}`
+  };
+}
+
 export function registerWebRoutes(ctx, deps) {
   const { scheduler, client, ledger, loopback, configStore, userManager, alertManager } = deps;
   const store = scheduler.store;
@@ -1528,53 +1705,8 @@ export function registerWebRoutes(ctx, deps) {
     {
       path: '/plugins/dsh-workbuddy2api/system/update/check',
       handler: async (_req, res) => {
-        try {
-          const apiRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
-            headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'dsh-workbuddy2api-updater' },
-            signal: AbortSignal.timeout(8000)
-          });
-          if (apiRes.status === 404) {
-            const tagsRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=1`, {
-              headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'dsh-workbuddy2api-updater' },
-              signal: AbortSignal.timeout(8000)
-            });
-            const tags = await tagsRes.json().catch(() => []);
-            const latestTag = Array.isArray(tags) && tags[0]?.name ? tags[0].name : `v${SERVICE_VERSION}`;
-            const normLatest = latestTag.replace(/^v/i, '');
-            sendJson(res, 200, {
-              ok: true,
-              currentVersion: SERVICE_VERSION,
-              latestVersion: latestTag,
-              hasUpdate: normLatest !== SERVICE_VERSION && latestTag !== `v${SERVICE_VERSION}`,
-              repoUrl: `https://github.com/${GITHUB_REPO}`,
-              releaseNotes: '当前仓库暂无正式 Release，已读取最新 Git Tag。'
-            });
-            return;
-          }
-          if (!apiRes.ok) {
-            throw new Error(`GitHub API HTTP ${apiRes.status}`);
-          }
-          const rel = await apiRes.json();
-          const latestVersion = String(rel.tag_name || '').trim();
-          const normLatest = latestVersion.replace(/^v/i, '');
-          sendJson(res, 200, {
-            ok: true,
-            currentVersion: SERVICE_VERSION,
-            latestVersion,
-            hasUpdate: Boolean(normLatest && normLatest !== SERVICE_VERSION),
-            releaseTitle: rel.name || latestVersion,
-            releaseNotes: rel.body || '',
-            releaseUrl: rel.html_url || `https://github.com/${GITHUB_REPO}/releases`,
-            publishedAt: rel.published_at || ''
-          });
-        } catch (err) {
-          sendJson(res, 200, {
-            ok: false,
-            currentVersion: SERVICE_VERSION,
-            repoUrl: `https://github.com/${GITHUB_REPO}`,
-            error: `检查更新失败: ${err.message}`
-          });
-        }
+        const result = await fetchLatestReleaseInfo();
+        sendJson(res, 200, result);
       }
     }
   ];
