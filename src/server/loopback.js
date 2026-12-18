@@ -384,6 +384,89 @@ export class LoopbackGateway {
     return this.sortCandidatesByHealth(deduped, enabledRealms);
   }
 
+  getPaidFallbackCandidates() {
+    const { enabledModels } = this._getRuntimeConfig();
+    const enabledSet = enabledModels.length > 0 ? new Set(enabledModels) : null;
+    const mergedMap = this.getModelCatalogMap();
+    const defaults = [
+      'global:hy4flash',
+      'cn:hy4flash',
+      'cn:hunyuan-2.0-thinking',
+      'global:gpt-6-luna',
+      'global:glm-5.3-flash',
+      'cn:glm-5.3-flash',
+      'global:minimax-m3.1-flash',
+      'cn:minimax-m3.1-flash',
+      'global:deepseek-v4.1-flash-sg',
+      'cn:deepseek-v4.1-flash',
+      'cn:hy4std',
+      'global:hy4std'
+    ];
+    const discoveredPaid = this.discoveredModels
+      .filter((m) => m && !m.isFree && m.multiplier > 0 && !isVideoModelId(m.id) && !isImageModelId(m.id))
+      .sort((a, b) => Number(a.multiplier || 99) - Number(b.multiplier || 99))
+      .map((m) => m.id);
+
+    const out = [];
+    const seen = new Set();
+    for (const raw of [...defaults, ...discoveredPaid]) {
+      const m = String(raw || '').trim();
+      if (!m || seen.has(m)) continue;
+      const meta = mergedMap.get(m);
+      if (meta && meta.isFree) continue;
+      if (enabledSet && !enabledSet.has(m) && !defaults.includes(m)) continue;
+      seen.add(m);
+      out.push(m);
+    }
+    return this.sortCandidatesByHealth(out);
+  }
+
+  /**
+   * 免费优先 + 免费全部不可用时回落收费/国内路线：
+   * 顺序恒为 [有健康账号的免费模型] -> [有健康账号的收费/国内兜底模型] -> [冷却中的免费模型] -> [冷却中的收费模型]
+   */
+  combineFreeAndPaidCandidates(freeCands = [], paidCands = []) {
+    const accs = this.scheduler.store.getAll().filter((a) => !this.scheduler.isAccountUnavailable(a));
+    const partition = (list) => {
+      const healthy = [];
+      const rest = [];
+      for (const m of list) {
+        if (this.scheduler.isRouteModelCooling(m)) {
+          rest.push(m);
+          continue;
+        }
+        const r = m.startsWith('global:') ? 'global' : m.startsWith('cn:') ? 'cn' : null;
+        const bare = m.replace(/^(cn:|global:|solo:|trae:)/i, '');
+        const hasHealthy = accs.some((a) => {
+          const accRealm = a.auth?.realm === 'global' ? 'global' : 'cn';
+          if (r && accRealm !== r) return false;
+          return !this.scheduler.isCoolingDown(a.account.uid, bare);
+        });
+        if (hasHealthy) healthy.push(m);
+        else rest.push(m);
+      }
+      return { healthy, rest };
+    };
+
+    const freePart = partition(freeCands);
+    const paidPart = partition(paidCands);
+    const combined = [
+      ...freePart.healthy,
+      ...paidPart.healthy,
+      ...freePart.rest,
+      ...paidPart.rest
+    ];
+    const deduped = [];
+    const seen = new Set();
+    for (const m of combined) {
+      if (m && !seen.has(m)) {
+        seen.add(m);
+        deduped.push(m);
+      }
+    }
+    return deduped;
+  }
+
   sortCandidatesByHealth(candidates = [], enabledRealms = null) {
     const healthyActive = [];
     const backupNormal = [];
@@ -415,8 +498,9 @@ export class LoopbackGateway {
     return [...healthyActive, ...backupNormal, ...coolingModels];
   }
 
-  resolveModelCandidates(requestedModel) {
+  resolveModelCandidates(requestedModel, options = {}) {
     const { aliases, modelRoutes } = this._getRuntimeConfig();
+    const allowPaidFallback = options.allowPaidFallback !== false;
     let target = String(requestedModel || 'auto-free').trim() || 'auto-free';
     const seen = new Set();
 
@@ -425,9 +509,14 @@ export class LoopbackGateway {
       target = aliases[target];
     }
 
-    if (target === 'auto-free' || target === 'free') {
-      const list = this.getFreeModelCandidates();
-      return list.length > 0 ? list : ['global:hy4free', 'cn:hy4free'];
+    const lowerTarget = target.toLowerCase();
+    if (lowerTarget === 'auto-free' || lowerTarget === 'free' || lowerTarget === 'auto' || lowerTarget === 'default-model') {
+      const freeList = this.getFreeModelCandidates();
+      const baseFree = freeList.length > 0 ? freeList : ['global:hy4flash-free', 'cn:hy4flash-free', 'global:deepseek-v4.1-flash', 'global:hy4free', 'cn:hy4free'];
+      if (!allowPaidFallback) {
+        return baseFree;
+      }
+      return this.combineFreeAndPaidCandidates(baseFree, this.getPaidFallbackCandidates());
     }
 
     if (Array.isArray(modelRoutes[target]) && modelRoutes[target].length > 0) {
@@ -437,9 +526,21 @@ export class LoopbackGateway {
     const clean = target.replace(/^(cn:|global:)/i, '').toLowerCase();
     if (['hy4free', 'hy4-free', 'hunyuan-free', 'hunyuan4-free'].includes(clean)) {
       const base = target.startsWith('cn:')
-        ? ['cn:hy4free', 'cn:hy4flash-exp1', 'cn:hy4flash-exp2', 'cn:hy4flash-exp3', 'global:hy4free']
-        : ['global:hy4free', 'cn:hy4free', 'cn:hy4flash-exp1', 'cn:hy4flash-exp2'];
+        ? ['cn:hy4free', 'cn:hy4flash-free', 'cn:hy4flash-exp1', 'cn:hy4flash-exp2', 'cn:hy4flash-exp3', 'global:hy4free']
+        : ['global:hy4free', 'global:hy4flash-free', 'cn:hy4free', 'cn:hy4flash-free', 'cn:hy4flash-exp1', 'cn:hy4flash-exp2'];
       return this.sortCandidatesByHealth(base);
+    }
+
+    // 裸模型 deepseek-v4.1-flash（国际版免费 x0.00 / 国内版收费 x0.11）：
+    // 先走国际版免费路线，若国际版免费不可用才按过期时间优先级降级到 -sg / 国内收费路线
+    if (target.toLowerCase() === 'deepseek-v4.1-flash') {
+      if (!allowPaidFallback) {
+        return ['global:deepseek-v4.1-flash'];
+      }
+      return this.combineFreeAndPaidCandidates(
+        ['global:deepseek-v4.1-flash'],
+        ['global:deepseek-v4.1-flash-sg', 'cn:deepseek-v4.1-flash']
+      );
     }
 
     return [target];
@@ -775,7 +876,10 @@ export class LoopbackGateway {
       if (!clean || seen.has(clean)) continue;
       let allowed = this._isConcreteCandidateAllowed(user, clean, catalogMap);
       if (!allowed && explicitOrigin) {
-        if (!isFreeRouteAlias(origReqModel) || this._isConcreteCandidateFree(clean, catalogMap)) {
+        const loOrig = String(origReqModel || '').trim().toLowerCase();
+        if (!isFreeRouteAlias(origReqModel) && loOrig !== '' && loOrig !== 'auto' && loOrig !== 'default-model') {
+          allowed = true;
+        } else if (this._isConcreteCandidateFree(clean, catalogMap)) {
           allowed = true;
         }
       }
@@ -1246,7 +1350,13 @@ export class LoopbackGateway {
       res.end(JSON.stringify(statusErr));
       return;
     }
-    const candidates = this.filterAllowedCandidates(reqUser, rawModel, this.resolveModelCandidates(rawModel), catalogMap);
+    const allowPaidFallback = !this._isUserRestricted(reqUser);
+    const candidates = this.filterAllowedCandidates(
+      reqUser,
+      rawModel,
+      this.resolveModelCandidates(rawModel, { allowPaidFallback }),
+      catalogMap
+    );
     if (candidates.length === 0) {
       const denyMsg = `Model "${requestedModel || body.model || rawModel}" has no permitted candidate models for this API key`;
       const statusErr = protocol === 'anthropic'

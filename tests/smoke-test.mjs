@@ -1656,4 +1656,83 @@ assert.deepStrictEqual(calledRealms11, ['global'], 'Global 免费账号仅占满
 fs.rmSync(tmpHome11, { recursive: true, force: true });
 console.log('   ✓ observedPaidModels 持久化、旧默认迁移、实时目录过滤与免费域排队测试全部通过');
 
-console.log('\n🎉 所有 31 项自动化全功能验证测试全部通过！');
+// 32. 测试「全部免费均不可用时回落收费/国内路线」与「全周期按到期时间先后用分（10天 < 25天 < 永不过期）」
+console.log('32. 测试免费不可用时回落收费/国内路线与全周期过期时间排序...');
+const tmpHome12 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-fb12-'));
+const cfg12 = new ConfigStore({}, { dshHome: tmpHome12 });
+const store12 = new AccountStore({ dshHome: tmpHome12, skipDiscovery: true });
+store12.upsert({ account: { uid: 'acc-10d', nickname: '10d' }, auth: { realm: 'cn', accessToken: 't-10d' } });
+store12.upsert({ account: { uid: 'acc-25d', nickname: '25d' }, auth: { realm: 'cn', accessToken: 't-25d' } });
+store12.upsert({ account: { uid: 'acc-perm', nickname: 'perm' }, auth: { realm: 'cn', accessToken: 't-perm' } });
+const sched12 = new Scheduler(store12, { configStore: cfg12, statePath: false });
+const now12 = Date.now();
+sched12.updateAccountCredits('acc-perm', 5000, 0, 0, null, 0);
+sched12.updateAccountCredits('acc-25d', 400, 0, 0, null, now12 + 25 * 86400 * 1000);
+sched12.updateAccountCredits(
+  'acc-10d',
+  300,
+  20,
+  now12 + 2 * 3600 * 1000,
+  [{ remain: 20, expireAtMs: now12 + 2 * 3600 * 1000 }],
+  now12 + 2 * 3600 * 1000,
+  [
+    { remain: 20, expireAtMs: now12 + 2 * 3600 * 1000 },
+    { remain: 280, expireAtMs: now12 + 10 * 86400 * 1000 }
+  ]
+);
+// 32a. 耗尽 2h 急迫包后，acc-10d 剩余的 10d 包必须继续优先于 acc-25d 与无过期 acc-perm
+sched12.deductAccountCredits('acc-10d', 20);
+assert.strictEqual(sched12.accountCredits.get('acc-10d').nextExpireAt > now12 + 9 * 86400 * 1000, true, '2h 包耗尽后 nextExpireAt 必须递推至 10d 包');
+const pick10dFirst = sched12.pickCandidates('cn', { bareModel: 'deepseek-v4.1-flash' })[0];
+assert.strictEqual(pick10dFirst.account.uid, 'acc-10d', '超过 7 天窗的 10 天到期包必须严于 25 天包及长期积分优先使用');
+
+// 32b. 全部免费模型都限流/冷却后，auto / deepseek-v4.1-flash 回落收费/国内路线且命中最早到期账号 acc-10d
+const called12 = [];
+const gw12 = new LoopbackGateway(
+  sched12,
+  {
+    async chatStream(acc, body) {
+      called12.push({ uid: acc.account.uid, realm: acc.auth.realm, model: body.model });
+      const b = String(body.model || '').toLowerCase();
+      if (b.includes('hy4flash-free') || b.includes('hy4free') || b.includes('quick-answer') || b.includes('hy3')) {
+        return { ok: false, status: 429, kind: ErrKind.SOFT_RATE, message: 'free quota limit' };
+      }
+      const enc = new TextEncoder();
+      return {
+        ok: true,
+        status: 200,
+        bodyStream: new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(enc.encode('data: {"id":"paid-ok","choices":[{"delta":{"content":"paid-fallback"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"credit":0.11}}\n\ndata: [DONE]\n\n'));
+            ctrl.close();
+          }
+        })
+      };
+    },
+    classifyError: () => ErrKind.NONE,
+    async fetchModels() { return []; }
+  },
+  new UsageLedger({ dshHome: tmpHome12 }),
+  { configStore: cfg12, port: 0 }
+);
+const p12 = await gw12.start();
+try {
+  const autoRes = await fetch(`http://127.0.0.1:${p12}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'auto', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+  });
+  assert.strictEqual(autoRes.status, 200, '全部免费不可用时，auto 必须自动回落到收费/国内路线返回 200');
+  const lastHit = called12[called12.length - 1];
+  assert.strictEqual(lastHit.uid, 'acc-10d', '回落收费/国内路线时必须优先使用最早过期账号 acc-10d');
+  assert.strictEqual(gw12.resolveModelCandidates('deepseek-v4.1-flash')[0], 'cn:deepseek-v4.1-flash', '无 Global 号时裸名 deepseek-v4.1-flash 直接走 CN 收费兜底');
+  store12.upsert({ account: { uid: 'acc-gl-12', nickname: 'gl12' }, auth: { realm: 'global', accessToken: 't-gl12' } });
+  assert.strictEqual(gw12.resolveModelCandidates('deepseek-v4.1-flash')[0], 'global:deepseek-v4.1-flash', '存在可用 Global 号时裸名 deepseek-v4.1-flash 必须优先尝试免费 Global');
+} finally {
+  gw12.stop();
+  sched12.stopAutoRoutines();
+  fs.rmSync(tmpHome12, { recursive: true, force: true });
+}
+console.log('   ✓ 免费耗尽后回落收费/国内路线与全周期过期时间排序测试全部通过');
+
+console.log('\n🎉 所有 32 项自动化全功能验证测试全部通过！');

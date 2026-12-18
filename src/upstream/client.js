@@ -361,6 +361,7 @@ export class UpstreamClient {
     let purchasedRemain = 0;
     let expiringRemain = 0;
     let earliestExpireAt = 0;
+    let nextExpireAt = 0;
     let packCount = 0;
     let activePackCount = 0;
     const packages = [];
@@ -409,6 +410,9 @@ export class UpstreamClient {
         }
 
         if (!isEnded && !Number.isNaN(expMs) && pRemain > 0) {
+          if (!nextExpireAt || expMs < nextExpireAt) {
+            nextExpireAt = expMs;
+          }
           if (expMs <= nowMs + soonWindowMs) {
             expiringRemain += pRemain;
             if (!earliestExpireAt || expMs < earliestExpireAt) {
@@ -441,10 +445,15 @@ export class UpstreamClient {
           remain += pr;
           bonusRemain += pr;
           if (pr > 0) activePackCount++;
-          if (!Number.isNaN(expMs) && pr > 0 && expMs <= nowMs + soonWindowMs) {
-            expiringRemain += pr;
-            if (!earliestExpireAt || expMs < earliestExpireAt) {
-              earliestExpireAt = expMs;
+          if (!Number.isNaN(expMs) && pr > 0) {
+            if (!nextExpireAt || expMs < nextExpireAt) {
+              nextExpireAt = expMs;
+            }
+            if (expMs <= nowMs + soonWindowMs) {
+              expiringRemain += pr;
+              if (!earliestExpireAt || expMs < earliestExpireAt) {
+                earliestExpireAt = expMs;
+              }
             }
           }
         }
@@ -466,6 +475,15 @@ export class UpstreamClient {
       total = remain;
     }
 
+    packages.sort((a, b) => {
+      const ea = Number(a.expireAtMs || 0);
+      const eb = Number(b.expireAtMs || 0);
+      if (ea > 0 && eb > 0 && ea !== eb) return ea - eb;
+      if (ea > 0 && eb <= 0) return -1;
+      if (eb > 0 && ea <= 0) return 1;
+      return Number(b.remain || 0) - Number(a.remain || 0);
+    });
+
     return {
       remain: Math.round(remain * 100) / 100,
       total: Math.round(total * 100) / 100,
@@ -475,6 +493,7 @@ export class UpstreamClient {
       purchasedRemain: Math.round(purchasedRemain * 100) / 100,
       expiringRemain: Math.round(expiringRemain * 100) / 100,
       earliestExpireAt,
+      nextExpireAt,
       packCount,
       activePackCount,
       packages,

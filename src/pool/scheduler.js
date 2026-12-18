@@ -244,10 +244,12 @@ export class Scheduler {
       if (targetRealm && targetRealm !== realm) continue;
       if (this.isCoolingDown(u, bare) || this.getInFlight(u) >= this.getLimitForAccount(acc)) continue;
       const c = this._getActiveCreditInfo(u, now);
-      if (c && c.remain > 0 && c.expiringRemain > 0) {
-        expList.push({ uid: u, expAt: Number(c.earliestExpireAt || 0) });
-        if (c.earliestExpireAt > 0 && (!minExpireAt || c.earliestExpireAt < minExpireAt)) {
-          minExpireAt = c.earliestExpireAt;
+      if (!c || c.remain <= 0) continue;
+      const expAt = Number(c.earliestExpireAt > 0 ? c.earliestExpireAt : (c.nextExpireAt || 0));
+      if (c.expiringRemain > 0 || expAt > 0) {
+        expList.push({ uid: u, expAt });
+        if (expAt > 0 && (!minExpireAt || expAt < minExpireAt)) {
+          minExpireAt = expAt;
         }
       }
     }
@@ -310,6 +312,21 @@ export class Scheduler {
     if (this._stateSaveTimer.unref) this._stateSaveTimer.unref();
   }
 
+  _extractAllExpireBuckets(packages = [], now = Date.now()) {
+    if (!Array.isArray(packages) || packages.length === 0) return null;
+    const buckets = [];
+    for (const p of packages) {
+      const r = Number(p?.remain || 0);
+      const expMs = Number(p?.expireAtMs || 0);
+      if (r > 0 && expMs > now - 60000) {
+        buckets.push({ remain: r, expireAtMs: expMs });
+      }
+    }
+    if (buckets.length === 0) return null;
+    buckets.sort((a, b) => a.expireAtMs - b.expireAtMs);
+    return buckets;
+  }
+
   _extractExpiringBuckets(packages = [], soonHours = 168, now = Date.now()) {
     if (!Array.isArray(packages) || packages.length === 0) return null;
     const cutoff = now + (soonHours > 0 ? soonHours : 168) * 3600 * 1000;
@@ -329,6 +346,15 @@ export class Scheduler {
   _getActiveCreditInfo(uid, now = Date.now()) {
     const cur = this.accountCredits.get(uid);
     if (!cur) return null;
+    if (Array.isArray(cur.allExpireBuckets) && cur.allExpireBuckets.length > 0) {
+      const aliveAll = cur.allExpireBuckets.filter((b) => b.remain > 0 && b.expireAtMs > now);
+      if (aliveAll.length !== cur.allExpireBuckets.length) {
+        cur.allExpireBuckets = aliveAll;
+        cur.nextExpireAt = cur.remain > 0 && aliveAll[0] ? aliveAll[0].expireAtMs : 0;
+      }
+    } else if (cur.nextExpireAt > 0 && cur.nextExpireAt <= now) {
+      cur.nextExpireAt = 0;
+    }
     if (Array.isArray(cur.expiringBuckets) && cur.expiringBuckets.length > 0) {
       const alive = cur.expiringBuckets.filter((b) => b.remain > 0 && b.expireAtMs > now);
       if (alive.length !== cur.expiringBuckets.length) {
@@ -344,14 +370,17 @@ export class Scheduler {
     return cur;
   }
 
-  updateAccountCredits(uid, remain = 0, expiringRemain = 0, earliestExpireAt = 0, expiringBuckets = null) {
+  updateAccountCredits(uid, remain = 0, expiringRemain = 0, earliestExpireAt = 0, expiringBuckets = null, nextExpireAt = 0, allExpireBuckets = null) {
     if (!uid) return;
     const rem = Math.max(0, Number(remain || 0));
     const exp = Math.max(0, Math.min(rem, Number(expiringRemain || 0)));
+    const earliest = exp > 0 ? Number(earliestExpireAt || 0) : 0;
+    const nextExp = rem > 0 ? Number(nextExpireAt || earliest || 0) : 0;
     const entry = {
       remain: rem,
       expiringRemain: exp,
-      earliestExpireAt: exp > 0 ? Number(earliestExpireAt || 0) : 0,
+      earliestExpireAt: earliest,
+      nextExpireAt: nextExp,
       updatedAt: Date.now()
     };
     if (Array.isArray(expiringBuckets) && expiringBuckets.length > 0 && exp > 0) {
@@ -360,8 +389,37 @@ export class Scheduler {
         .map((b) => ({ remain: Number(b.remain), expireAtMs: Number(b.expireAtMs) }))
         .sort((a, b) => a.expireAtMs - b.expireAtMs);
     }
+    if (Array.isArray(allExpireBuckets) && allExpireBuckets.length > 0 && rem > 0) {
+      entry.allExpireBuckets = allExpireBuckets
+        .filter((b) => Number(b.remain) > 0 && Number(b.expireAtMs) > 0)
+        .map((b) => ({ remain: Number(b.remain), expireAtMs: Number(b.expireAtMs) }))
+        .sort((a, b) => a.expireAtMs - b.expireAtMs);
+      if (!entry.nextExpireAt && entry.allExpireBuckets[0]) {
+        entry.nextExpireAt = entry.allExpireBuckets[0].expireAtMs;
+      }
+    }
     this.accountCredits.set(uid, entry);
     this._scheduleSaveState();
+  }
+
+  _deductFromBucketsFIFO(buckets, deductAmt) {
+    let left = deductAmt;
+    const remaining = [];
+    for (const b of buckets) {
+      const bRem = Number(b.remain || 0);
+      if (bRem <= 0) continue;
+      if (left > 0) {
+        const take = Math.min(bRem, left);
+        left -= take;
+        const after = Math.round((bRem - take) * 100) / 100;
+        if (after > 0) {
+          remaining.push({ remain: after, expireAtMs: Number(b.expireAtMs || 0) });
+        }
+      } else {
+        remaining.push({ remain: bRem, expireAtMs: Number(b.expireAtMs || 0) });
+      }
+    }
+    return remaining;
   }
 
   deductAccountCredits(uid, credit = 0) {
@@ -373,39 +431,31 @@ export class Scheduler {
     let nextExpiring = Math.max(0, Math.min(nextRemain, Number(cur.expiringRemain || 0) - deductAmt));
     let nextEarliest = nextExpiring > 0 ? Number(cur.earliestExpireAt || 0) : 0;
     let nextBuckets = cur.expiringBuckets;
+    let nextExpAt = nextRemain > 0 ? Number(cur.nextExpireAt || 0) : 0;
+    let nextAllBuckets = cur.allExpireBuckets;
 
     if (Array.isArray(cur.expiringBuckets) && cur.expiringBuckets.length > 0) {
-      let left = deductAmt;
-      const remainingBuckets = [];
-      for (const b of cur.expiringBuckets) {
-        const bRem = Number(b.remain || 0);
-        if (bRem <= 0) continue;
-        if (left > 0) {
-          const take = Math.min(bRem, left);
-          left -= take;
-          const after = Math.round((bRem - take) * 100) / 100;
-          if (after > 0) {
-            remainingBuckets.push({ remain: after, expireAtMs: Number(b.expireAtMs || 0) });
-          }
-        } else {
-          remainingBuckets.push({ remain: bRem, expireAtMs: Number(b.expireAtMs || 0) });
-        }
-      }
-      nextBuckets = remainingBuckets;
-      nextExpiring = Math.min(
-        nextRemain,
-        remainingBuckets.reduce((sum, b) => sum + b.remain, 0)
-      );
-      nextEarliest = nextExpiring > 0 && remainingBuckets[0] ? remainingBuckets[0].expireAtMs : 0;
+      nextBuckets = this._deductFromBucketsFIFO(cur.expiringBuckets, deductAmt);
+      nextExpiring = Math.min(nextRemain, nextBuckets.reduce((sum, b) => sum + b.remain, 0));
+      nextEarliest = nextExpiring > 0 && nextBuckets[0] ? nextBuckets[0].expireAtMs : 0;
+    }
+    if (Array.isArray(cur.allExpireBuckets) && cur.allExpireBuckets.length > 0) {
+      nextAllBuckets = nextRemain > 0 ? this._deductFromBucketsFIFO(cur.allExpireBuckets, deductAmt) : [];
+      nextExpAt = nextRemain > 0 && nextAllBuckets[0] ? nextAllBuckets[0].expireAtMs : 0;
+    } else if (cur.expiringRemain > 0 && nextExpiring <= 0 && (!cur.earliestExpireAt || Number(cur.nextExpireAt || 0) === Number(cur.earliestExpireAt || 0))) {
+      // 未传全量桶数组时，若唯一记录的到期积分已扣完，则同步清空 nextExpireAt，让后续顺延至其余有过期时间的账号
+      nextExpAt = 0;
     }
 
     const updated = {
       remain: Math.round(nextRemain * 100) / 100,
       expiringRemain: Math.round(nextExpiring * 100) / 100,
       earliestExpireAt: nextEarliest,
+      nextExpireAt: nextExpAt > 0 ? nextExpAt : nextEarliest,
       updatedAt: Date.now()
     };
     if (Array.isArray(nextBuckets)) updated.expiringBuckets = nextBuckets;
+    if (Array.isArray(nextAllBuckets)) updated.allExpireBuckets = nextAllBuckets;
     this.accountCredits.set(uid, updated);
     this._scheduleSaveState();
   }
@@ -1035,11 +1085,13 @@ export class Scheduler {
           if (tier < bestTier) bestTier = tier;
           if (tier === 1) hasTier1 = true;
         }
-        if (c && c.remain > 0 && c.expiringRemain > 0) {
-          hasUrgentExpiring = true;
-          const expAt = Number(c.earliestExpireAt || 0);
-          if (expAt > 0 && (!minExpireAt || expAt < minExpireAt)) {
-            minExpireAt = expAt;
+        if (c && c.remain > 0) {
+          const expAt = Number(c.earliestExpireAt > 0 ? c.earliestExpireAt : (c.nextExpireAt || 0));
+          if (c.expiringRemain > 0 || expAt > 0) {
+            hasUrgentExpiring = true;
+            if (expAt > 0 && (!minExpireAt || expAt < minExpireAt)) {
+              minExpireAt = expAt;
+            }
           }
         }
       }
@@ -1120,25 +1172,28 @@ export class Scheduler {
         }
       }
 
-      // 7. 快过期积分绝对优先调度（仅在非免费/非 Tier0 时压倒常规余额与粘性）
+      // 7. 快过期积分与有限到期时间按到期先后绝对优先调度（仅在非免费/非 Tier0 时压倒常规余额与粘性）
       const creditInfo = this._getActiveCreditInfo(uid, now);
-      const hasExpiring = Boolean(creditInfo && creditInfo.remain > 0 && creditInfo.expiringRemain > 0);
+      const expAt = Number(
+        creditInfo ? (creditInfo.earliestExpireAt > 0 ? creditInfo.earliestExpireAt : (creditInfo.nextExpireAt || 0)) : 0
+      );
+      const hasExpiring = Boolean(creditInfo && creditInfo.remain > 0 && (creditInfo.expiringRemain > 0 || expAt > 0));
       let inUrgentCohort = false;
       if (useExpiringPriority && hasExpiring && (!targetRealm || targetRealm === realm)) {
         penalty -= 50000;
-        const expAt = Number(creditInfo.earliestExpireAt || 0);
         if (minExpireAt > 0) {
           if (expAt > 0 && expAt <= minExpireAt + EXPIRING_COHORT_MS) {
             penalty -= 20000;
             inUrgentCohort = true;
           } else if (expAt > 0) {
             const diffHours = Math.max(0, (expAt - minExpireAt) / 3600000);
-            penalty -= Math.max(0, 15000 - diffHours * 25);
+            penalty -= Math.max(500, 15000 - diffHours * 5);
           }
         } else {
           inUrgentCohort = true;
         }
-        const expRatio = Math.min(1, creditInfo.expiringRemain / creditInfo.remain);
+        const expAmt = creditInfo.expiringRemain > 0 ? creditInfo.expiringRemain : creditInfo.remain;
+        const expRatio = Math.min(1, expAmt / creditInfo.remain);
         penalty -= expRatio * 500;
       }
 
@@ -1373,7 +1428,8 @@ export class Scheduler {
         const bal = await this.client.fetchBalance(acc);
         const soonHrs = Number(this.configStore?.get?.('expiringSoonHours') || 168);
         const buckets = this._extractExpiringBuckets(bal.packages, soonHrs);
-        this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt, buckets);
+        const allBuckets = this._extractAllExpireBuckets(bal.packages);
+        this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt, buckets, bal.nextExpireAt, allBuckets);
         acc.balance = bal;
         this.reenableIfCredits(uid, bal.remain);
         synced++;
@@ -1415,7 +1471,8 @@ export class Scheduler {
       const bal = await this.client.fetchBalance(account);
       const soonHrs = Number(this.configStore?.get?.('expiringSoonHours') || 168);
       const buckets = this._extractExpiringBuckets(bal.packages, soonHrs);
-      this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt, buckets);
+      const allBuckets = this._extractAllExpireBuckets(bal.packages);
+      this.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt, buckets, bal.nextExpireAt, allBuckets);
       account.balance = bal;
       this.store?.save?.();
       const revived = this.reenableIfCredits(uid, bal.remain);
