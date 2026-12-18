@@ -41,7 +41,7 @@ export const PROVIDER_NAME = 'workbuddy';
 export const PROVIDER_ALIAS = 'workbuddy2api';
 export const SETTINGS_NS = 'settings.workbuddy2api';
 export const SIDEBAR_PANEL_ID = 'workbuddy2api-panel';
-export const SERVICE_VERSION = '1.3.10';
+export const SERVICE_VERSION = '1.3.11';
 export const GITHUB_REPO = 'XCool-603/dsh-workbuddy2api';
 
 export const DEFAULT_GATEWAY_PORT = 7863;
@@ -205,13 +205,15 @@ export const STATIC_MODELS = [
     badge: '智能免费'
   }),
   // Global 国际版真实倍率目录
+  mEntry({ id: 'global:hy4flash-free', name: 'Hy4 Flash Free (Global)', description: '最新混元旗舰极速免费版', realm: 'global', contextWindow: 960000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.00', badge: '免费' }),
+  mEntry({ id: 'global:quick-answer', name: 'Quick Answer (Global)', description: '极速免费问答模型', realm: 'global', contextWindow: 200000, maxTokens: 32000, credits: 'x0.00', badge: '免费' }),
   mEntry({ id: 'global:hy4free', name: 'Hy4 Free (Global)', description: '最新旗舰模型，Agent与多模专长', realm: 'global', contextWindow: 960000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.00', badge: '免费' }),
   mEntry({ id: 'global:hy3', name: 'Hy3 (Global)', description: '混元思考模型，增强推理能力', realm: 'global', contextWindow: 200000, maxTokens: 32000, supportsReasoning: true, supportedEfforts: ['low', 'high'], credits: 'x0.00', badge: 'Free now' }),
   mEntry({ id: 'global:gpt-6-luna', name: 'GPT-6-Luna (Global)', description: '高吞吐高性价比轻量任务模型', realm: 'global', contextWindow: 272000, maxTokens: 72000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh'], credits: 'x0.07' }),
   mEntry({ id: 'global:glm-5.3-flash', name: 'GLM-5.3-Flash (Global)', description: '原生多模态视觉与极速编程模型', realm: 'global', contextWindow: 1000000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.08' }),
   mEntry({ id: 'global:minimax-m3.1-flash', name: 'MiniMax-M3.1-Flash (Global)', description: '原生多模态 Agent 与极速推理', realm: 'global', contextWindow: 200000, maxTokens: 32000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x0.08' }),
   mEntry({ id: 'global:deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash (Global)', description: 'DeepSeek 旗舰模型，1M 上下文窗口，原生多模态，国际版免费', realm: 'global', contextWindow: 1000000, maxTokens: 128000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.00', badge: '免费' }),
-  mEntry({ id: 'global:deepseek-v4.1-flash-sg', name: 'DeepSeek-V4.1-Flash SG (Global)', description: 'DeepSeek 旗舰模型（新加坡节点），1M 上下文窗口，原生多模态，国际版免费', realm: 'global', contextWindow: 1000000, maxTokens: 128000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.00', badge: '免费' }),
+  mEntry({ id: 'global:deepseek-v4.1-flash-sg', name: 'DeepSeek-V4.1-Flash SG (Global)', description: 'DeepSeek 旗舰模型（新加坡节点，x0.11 收费）', realm: 'global', contextWindow: 1000000, maxTokens: 128000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'high', 'max'], credits: 'x0.11' }),
   mEntry({ id: 'global:gpt-5.6-luna', name: 'GPT-5.6-Luna (Global)', description: 'OpenAI 轻量模型，响应快速', realm: 'global', contextWindow: 272000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x0.14' }),
   mEntry({ id: 'global:default-model', name: 'Auto (Global)', description: '快速响应，适合日常问答和简单任务', realm: 'global', contextWindow: 176000, maxTokens: 24000, supportsImages: true, credits: 'x0.15' }),
   mEntry({ id: 'global:hy4std', name: 'Hy4 Standard (Global)', description: '混元旗舰标准版', realm: 'global', contextWindow: 960000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.29' }),
@@ -228,6 +230,7 @@ export const STATIC_MODELS = [
   mEntry({ id: 'global:gpt-5.6-sol', name: 'GPT-5.6-Sol (Global)', description: 'OpenAI 深度长程推理', realm: 'global', contextWindow: 272000, maxTokens: 72000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x3.47' }),
   mEntry({ id: 'global:gpt-6-astra', name: 'GPT-6-Astra (Global)', description: 'OpenAI 顶级复杂推理旗舰', realm: 'global', contextWindow: 272000, maxTokens: 72000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], credits: 'x6.67', badge: '最高倍率' }),
   // CN 国内版真实倍率目录
+  mEntry({ id: 'cn:hy4flash-free', name: 'Hy4 Flash 限时免费 (CN)', description: '混元旗舰极速限时免费版', realm: 'cn', contextWindow: 960000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.00', badge: '限时免费' }),
   mEntry({ id: 'cn:hy4free', name: 'Hy4 限时免费 (CN)', description: '最新旗舰模型，Agent与多模专长', realm: 'cn', contextWindow: 960000, maxTokens: 64000, supportsImages: true, supportsReasoning: true, supportedEfforts: ['high'], credits: 'x0.00', badge: '限时免费' }),
   mEntry({ id: 'cn:hy3', name: 'Hy3 限时免费 (CN)', description: '混元思考模型，增强推理能力', realm: 'cn', contextWindow: 200000, maxTokens: 32000, supportsReasoning: true, credits: 'x0.00', badge: '限时免费' }),
   mEntry({ id: 'cn:hunyuan-2.0-thinking', name: 'Hunyuan-2.0-Thinking (CN)', description: '混元 2.0 思考轻量模型', realm: 'cn', contextWindow: 128000, maxTokens: 16000, supportsReasoning: true, credits: 'x0.04' }),

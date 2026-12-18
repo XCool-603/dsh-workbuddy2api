@@ -1210,7 +1210,8 @@ export class Scheduler {
     const strictRealm = Boolean(
       options.strictRealm ||
       (targetRealm && options.isFree) ||
-      (targetRealm && options.hasBackupCandidate)
+      (targetRealm && options.hasBackupCandidate) ||
+      (targetRealm === 'global' && bareModel.endsWith('-sg'))
     );
     const pickOpts = {
       sessionKey: options.sessionKey,
@@ -1220,6 +1221,22 @@ export class Scheduler {
       strictRealm
     };
     let candidates = this.pickCandidates(targetRealm, pickOpts);
+    // 若客户端传裸名（如 deepseek-v4.1-flash）且存在免费域（如 global），当免费域尚有非冷却账号时，
+    // 优先在免费域内排队等待，避免高并发瞬间溢出打到收费域（cn）白白扣积分。
+    let activeTargetRealm = targetRealm;
+    if (!targetRealm && !strictRealm && Array.isArray(options.freeRealms) && options.freeRealms.length > 0) {
+      const freeSet = new Set(options.freeRealms);
+      const healthyFreeCands = candidates.filter(
+        (a) => freeSet.has(a.auth?.realm === 'global' ? 'global' : 'cn') && !this.isCoolingDown(a.account.uid, bareModel)
+      );
+      if (healthyFreeCands.length > 0) {
+        candidates = healthyFreeCands;
+        if (options.freeRealms.length === 1) {
+          activeTargetRealm = options.freeRealms[0];
+          pickOpts.strictRealm = true;
+        }
+      }
+    }
     if (options.isFree || options.hasBackupCandidate) {
       const nonCooling = candidates.filter((a) => !this.isCoolingDown(a.account.uid, bareModel));
       if (nonCooling.length > 0) {
@@ -1316,7 +1333,7 @@ export class Scheduler {
     // 若尚未尝试任何账号（说明未冷却账号全部并发占满），尝试进入并发等待队列
     if (attempted.size === 0 && waitMs > 0) {
       const queuedAcc = await this.acquireWithQueue(() => {
-        return this.pickCandidates(targetRealm, pickOpts).filter(
+        return this.pickCandidates(activeTargetRealm, pickOpts).filter(
           (a) => !this.isCoolingDown(a.account.uid, bareModel)
         );
       }, waitMs);

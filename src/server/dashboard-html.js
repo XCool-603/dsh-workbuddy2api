@@ -1999,9 +1999,11 @@ export function renderConsoleHtml(opts = {}) {
       }
       if (out.length === 0) {
         add('auto-free', 'x0.00', true);
-        add('global:hy4free', 'x0.00', true);
-        add('cn:hy4free', 'x0.00', true);
-        add('global:deepseek-v4.1-flash-sg', 'x0.00', true);
+        add('global:deepseek-v4.1-flash', 'x0.00', true);
+        add('global:hy4flash-free', 'x0.00', true);
+        add('cn:hy4flash-free', 'x0.00', true);
+        add('global:quick-answer', 'x0.00', true);
+        add('global:deepseek-v4.1-flash-sg', 'x0.11', false);
         add('cn:deepseek-v4.1-flash', 'x0.11', false);
         add('cn:glm-5.3', 'x0.69', false);
         add('global:gpt-6.1-sol', 'x1.33', false);

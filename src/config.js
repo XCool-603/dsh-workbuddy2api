@@ -63,7 +63,15 @@ export const defaultConfig = {
   enabledModels: [],
   aliases: { ...DEFAULT_MODEL_ALIASES },
   modelRoutes: {},
-  freeModels: ['global:hy4free', 'cn:hy4free', 'global:deepseek-v4.1-flash-sg', 'global:hy3', 'cn:hy3'],
+  freeModels: [
+    'global:hy4flash-free',
+    'cn:hy4flash-free',
+    'global:deepseek-v4.1-flash',
+    'global:quick-answer',
+    'global:hy4free',
+    'cn:hy4free'
+  ],
+  observedPaidModels: [],
   schedule: { ...defaultScheduleConfig },
   ipWhitelist: { ...defaultIPWhitelistConfig },
   alerts: { ...defaultAlertsConfig }
@@ -95,6 +103,9 @@ export function unwrapConfig(raw) {
     freeModels: Array.isArray(src.freeModels) && src.freeModels.length > 0
       ? [...src.freeModels]
       : [...defaultConfig.freeModels],
+    observedPaidModels: Array.isArray(src.observedPaidModels)
+      ? [...new Set(src.observedPaidModels.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean))]
+      : [],
     schedule: {
       ...defaultScheduleConfig,
       ...schedIn,
@@ -138,8 +149,22 @@ export class ConfigStore {
     try {
       if (fs.existsSync(this.configPath)) {
         const disk = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+        // 自动迁移早期版本遗留的已失效/已调价收费默认 freeModels 清单（如 global:deepseek-v4.1-flash-sg、hy3）
+        const LEGACY_FREE_LISTS = [
+          'global:hy4free,cn:hy4free,global:deepseek-v4.1-flash-sg,global:hy3,cn:hy3',
+          'global:hy4free,cn:hy4free,global:deepseek-v4.1-flash,global:deepseek-v4.1-flash-sg,global:hy3,cn:hy3'
+        ];
+        let migrated = false;
+        if (Array.isArray(disk.freeModels)) {
+          const sig = disk.freeModels.map((x) => String(x || '').trim().toLowerCase()).join(',');
+          if (LEGACY_FREE_LISTS.includes(sig)) {
+            disk.freeModels = [...defaultConfig.freeModels];
+            migrated = true;
+          }
+        }
         // 磁盘持久化配置优先生效，确保网关重启后 WebUI 修改的参数不丢失
         this.data = unwrapConfig({ ...override, ...disk });
+        if (migrated) this.save();
       }
     } catch (e) {
       console.warn('[config-store] 读取持久化配置异常:', e.message);
@@ -173,6 +198,8 @@ export class ConfigStore {
         merged.enabledModels = [...v];
       } else if (k === 'freeModels' && Array.isArray(v)) {
         merged.freeModels = [...v];
+      } else if (k === 'observedPaidModels' && Array.isArray(v)) {
+        merged.observedPaidModels = [...v];
       } else if (k in defaultConfig) {
         merged[k] = v;
       }

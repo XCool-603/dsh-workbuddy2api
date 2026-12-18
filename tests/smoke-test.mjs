@@ -1183,7 +1183,7 @@ try {
     { id: 'global:sneaky-paid', isFree: true, credits: 'x0.00', rate: 'x0.00' }
   ];
   um7.setUserPermissions('share_guest', { modelScope: 'free_only', allowedModels: [] });
-  for (const freeGlobalModel of ['global:deepseek-v4.1-flash-sg', 'global:deepseek-v4.1-flash']) {
+  for (const freeGlobalModel of ['global:hy4flash-free', 'global:quick-answer', 'global:deepseek-v4.1-flash']) {
     const okGlRes7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
@@ -1191,13 +1191,13 @@ try {
     });
     assert.strictEqual(okGlRes7.status, 200, `国际版 ${freeGlobalModel} 免费模型应放行返回 200`);
   }
-  for (const paidCnModel of ['cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash']) {
+  for (const paidModel of ['cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'global:deepseek-v4.1-flash-sg']) {
     const denyCnRes7 = await fetch(`http://127.0.0.1:${p7}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shareUser.apiKey}` },
-      body: JSON.stringify({ model: paidCnModel, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+      body: JSON.stringify({ model: paidModel, stream: false, messages: [{ role: 'user', content: 'hi' }] })
     });
-    assert.strictEqual(denyCnRes7.status, 403, `国内版 ${paidCnModel} 仍为收费模型，未授权时必须返回 403`);
+    assert.strictEqual(denyCnRes7.status, 403, `收费模型 ${paidModel} 未授权时必须返回 403`);
   }
 
   // 运行时实测扣费自动降级（按 realm 隔离）：cn:sneaky-paid 扣费后降级为 403，且不误伤 global:sneaky-paid
@@ -1461,7 +1461,8 @@ for await (const ev of pi9.adapter.stream({ model: 'auto', messages: [{ role: 'u
 assert.ok(events9.some((e) => e.type === 'text-delta' && e.text === 'hi'), 'pi-ai-adapter 应正确产出流式文本');
 assert.ok(ledger9.getStats().today.credit >= 2.5, 'pi-ai-adapter 必须把上游实测 credit 记入用量账本');
 assert.strictEqual(sched9.accountCredits.get('acc-idle-9').remain, 197.5, 'pi-ai-adapter 必须实时扣减本地缓存账号积分');
-assert.strictEqual(sched9.isCoolingDown('acc-idle-9', 'hy4free'), true, 'pi-ai-adapter 遇到 quota=100% 必须触发免费模型冷却');
+const expectedBare9 = gw9.resolveModelCandidates('auto-free')[0].replace(/^(cn:|global:)/i, '');
+assert.strictEqual(sched9.isCoolingDown('acc-idle-9', expectedBare9), true, 'pi-ai-adapter 遇到 quota=100% 必须触发免费模型冷却');
 gw9.stop();
 fs.rmSync(tmpHome9, { recursive: true, force: true });
 console.log('   ✓ 实测免费优先、快过期梯队、闲置补偿、活动补偿与 DSH 原生适配器联动全部通过');
@@ -1617,4 +1618,42 @@ assert.strictEqual(cleanBackupCands[0].auth.realm, 'cn');
 assert.strictEqual(extractAccountCandidates('{\n  "allow_register": false,\n  "users": [{"username": "alice"}]\n}', 'global').length, 0, '非凭证 JSON 不得跌落逐行冒号切分');
 console.log('   ✓ 官方 ZIP 备份元数据过滤与 JSON 防误判测试全部通过');
 
-console.log('\n🎉 所有 30 项自动化全功能验证测试全部通过！');
+// 31. 测试 observedPaidModels 持久化、旧 freeModels 自动迁移及实时目录收费剔除
+console.log('31. 测试 observedPaidModels 持久化、旧免费池迁移与动态目录收费过滤...');
+const tmpHome11 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-cfg11-'));
+const cfg11Path = path.join(tmpHome11, '.workbuddy2api-config.json');
+fs.writeFileSync(cfg11Path, JSON.stringify({
+  freeModels: ['global:hy4free', 'cn:hy4free', 'global:deepseek-v4.1-flash-sg', 'global:hy3', 'cn:hy3']
+}, null, 2));
+const cfg11 = new ConfigStore({}, { dshHome: tmpHome11 });
+assert.ok(!cfg11.get('freeModels').includes('global:deepseek-v4.1-flash-sg'), '旧默认 freeModels 应自动迁移剔除已调价收费的 -sg');
+assert.ok(cfg11.get('freeModels').includes('global:deepseek-v4.1-flash') && cfg11.get('freeModels').includes('global:hy4flash-free'));
+const store11 = new AccountStore({ dshHome: tmpHome11, skipDiscovery: true });
+store11.upsert({ account: { uid: 'gl-11', nickname: 'gl11' }, auth: { realm: 'global', accessToken: 't-gl11' } });
+store11.upsert({ account: { uid: 'cn-11', nickname: 'cn11' }, auth: { realm: 'cn', accessToken: 't-cn11' } });
+const sched11 = new Scheduler(store11, { configStore: cfg11, maxInFlightGlobal: 1, maxInFlightCN: 2, queueTimeoutMs: 800 });
+const gw11 = new LoopbackGateway(sched11, { async fetchModels() { return []; }, classifyError: () => ErrKind.NONE }, new UsageLedger({ dshHome: tmpHome11 }), { configStore: cfg11, port: 0 });
+gw11._handleObservedUsageCost('gl-11', 'global:custom-trial', { isFree: true }, { hasCredit: true, credit: 0.25 }, '');
+const cfg11Reloaded = new ConfigStore({}, { dshHome: tmpHome11 });
+assert.ok(cfg11Reloaded.get('observedPaidModels').includes('global:custom-trial'), 'observedPaidModels 必须真实写入并持久化到磁盘');
+gw11.discoveredModels = [{ id: 'global:hy4free', isFree: false, credits: 'x0.29', rate: 'x0.29', source: 'upstream' }];
+const freeCands11 = gw11.getFreeModelCandidates();
+assert.ok(!freeCands11.includes('global:hy4free'), '实时上游目录明确标价收费后必须立即从 auto-free 剔除');
+// 当 gl-11 正在并发占满时，裸名 deepseek-v4.1-flash 应排队等待 gl-11 而不是溢出到收费的 cn-11
+assert.strictEqual(sched11.acquire(store11.get('gl-11')), true);
+const calledRealms11 = [];
+setTimeout(() => sched11.release(store11.get('gl-11')), 60);
+const exec11 = await sched11.executeWithFailover(
+  'deepseek-v4.1-flash',
+  async (acc) => {
+    calledRealms11.push(acc.auth.realm);
+    return { ok: true, bodyStream: new ReadableStream({ start(c) { c.close(); } }) };
+  },
+  { isFree: true, freeRealms: ['global'] }
+);
+exec11.release();
+assert.deepStrictEqual(calledRealms11, ['global'], 'Global 免费账号仅占满并发时，裸模型 deepseek-v4.1-flash 应排队等待 Global 而不得溢出到 CN 收费账号');
+fs.rmSync(tmpHome11, { recursive: true, force: true });
+console.log('   ✓ observedPaidModels 持久化、旧默认迁移、实时目录过滤与免费域排队测试全部通过');
+
+console.log('\n🎉 所有 31 项自动化全功能验证测试全部通过！');

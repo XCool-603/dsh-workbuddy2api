@@ -49,6 +49,7 @@ import { matchesAllowedModelList, normalizeModelScope, stripModelRealmPrefix } f
 import { executeImageRequest } from '../upstream/images.js';
 
 const BUILTIN_ZERO_CREDIT_MODELS = new Set([
+  'hy4flash-free',
   'hy4free',
   'hy4-free',
   'hunyuan-free',
@@ -76,6 +77,12 @@ const KNOWN_PAID_CN_MODELS = new Set([
   'glm-4-flash'
 ]);
 
+// 腾讯自 2026-12-17 起将国际版 SG 节点 deepseek-v4.1-flash-sg 调价为 x0.11 收费；
+// 仅保留非 -sg 的 global:deepseek-v4.1-flash 与 global:quick-answer 为 0 算力免费模型。
+const KNOWN_PAID_GLOBAL_MODELS = new Set([
+  'deepseek-v4.1-flash-sg'
+]);
+
 function normalizeModelRealmAndBare(modelId) {
   const clean = String(modelId || '').trim().toLowerCase();
   if (!clean) return { realm: 'cn', bare: '', hasExplicitPrefix: false };
@@ -97,11 +104,8 @@ function isBuiltinZeroCreditModel(modelId) {
   if (!clean) return false;
   const bare = stripModelRealmPrefix(clean).toLowerCase();
   if (BUILTIN_ZERO_CREDIT_MODELS.has(bare)) return true;
-  // 国际版 (global) deepseek-v4.1-flash / deepseek-v4.1-flash-sg 官方免费
-  if (clean.startsWith('global:') && (bare === 'deepseek-v4.1-flash' || bare === 'deepseek-v4.1-flash-sg')) {
-    return true;
-  }
-  if (!clean.startsWith('cn:') && bare === 'deepseek-v4.1-flash-sg') {
+  // 国际版 (global) 非 -sg 的 deepseek-v4.1-flash 与 quick-answer 官方免费
+  if (clean.startsWith('global:') && (bare === 'deepseek-v4.1-flash' || bare === 'quick-answer')) {
     return true;
   }
   return false;
@@ -231,9 +235,20 @@ export class LoopbackGateway {
     if (!clean) return false;
     const { realm, bare, hasExplicitPrefix } = normalizeModelRealmAndBare(clean);
     if (realm === 'cn' && KNOWN_PAID_CN_MODELS.has(bare)) return true;
+    if (realm === 'global' && KNOWN_PAID_GLOBAL_MODELS.has(bare)) {
+      const liveGlobal = this.discoveredModels.find((m) => String(m.id || '').toLowerCase() === `global:${bare}`);
+      if (!liveGlobal || !liveGlobal.isFree) return true;
+    }
     if (this.observedPaidModels.has(clean) || this.observedPaidModels.has(`${realm}:${bare}`)) return true;
     if (!hasExplicitPrefix && this.observedPaidModels.has(bare)) return true;
     return false;
+  }
+
+  isCatalogPaid(modelId) {
+    const clean = String(modelId || '').trim().toLowerCase();
+    if (!clean) return false;
+    const live = this.discoveredModels.find((m) => String(m.id || '').toLowerCase() === clean);
+    return Boolean(live && live.isFree === false);
   }
 
   markObservedPaidModel(modelId, credit = 0) {
@@ -276,7 +291,7 @@ export class LoopbackGateway {
       enabledModels: Array.isArray(cfg.enabledModels) ? cfg.enabledModels : [...this.enabledModels],
       freeModels: Array.isArray(cfg.freeModels) && cfg.freeModels.length > 0
         ? cfg.freeModels
-        : ['global:hy4free', 'cn:hy4free', 'global:deepseek-v4.1-flash-sg', 'global:hy3', 'cn:hy3'],
+        : ['global:hy4flash-free', 'cn:hy4flash-free', 'global:deepseek-v4.1-flash', 'global:quick-answer', 'global:hy4free', 'cn:hy4free'],
       promptMode: cfg.promptMode || 'none',
       promptText: cfg.promptText || '',
       streamIdleTimeoutMs: Math.max(10000, Number(cfg.streamIdleTimeoutMs || DEFAULT_STREAM_IDLE_TIMEOUT_MS)),
@@ -349,19 +364,19 @@ export class LoopbackGateway {
       ...(Array.isArray(modelRoutes['auto-free']) ? modelRoutes['auto-free'] : []),
       ...(Array.isArray(modelRoutes['free']) ? modelRoutes['free'] : []),
       ...this.discoveredModels.filter((m) => m.isFree && !this.isPaidModelOverride(m.id)).map((m) => m.id),
-      'global:hy4free',
-      'cn:hy4free',
+      'global:hy4flash-free',
+      'cn:hy4flash-free',
       'global:deepseek-v4.1-flash',
-      'global:deepseek-v4.1-flash-sg',
-      'global:hy3',
-      'cn:hy3'
+      'global:quick-answer',
+      'global:hy4free',
+      'cn:hy4free'
     ];
 
     const deduped = [];
     const seen = new Set();
     for (const item of rawList) {
       const m = String(item || '').trim();
-      if (!m || seen.has(m) || this.isPaidModelOverride(m)) continue;
+      if (!m || seen.has(m) || this.isPaidModelOverride(m) || this.isCatalogPaid(m)) continue;
       seen.add(m);
       deduped.push(m);
     }
@@ -687,7 +702,7 @@ export class LoopbackGateway {
   _isConcreteCandidateFree(candidate, catalogMap = null) {
     const clean = String(candidate || '').trim();
     if (!clean) return false;
-    if (this.isPaidModelOverride(clean)) return false;
+    if (this.isPaidModelOverride(clean) || this.isCatalogPaid(clean)) return false;
     if (isBuiltinZeroCreditModel(clean)) return true;
     const map = catalogMap || this.getModelCatalogMap();
     const bare = stripModelRealmPrefix(clean);
