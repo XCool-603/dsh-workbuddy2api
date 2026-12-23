@@ -903,8 +903,6 @@ export class LoopbackGateway {
     } else if (low.startsWith('cn:')) {
       realm = 'cn';
       bare = clean.slice('cn:'.length);
-    } else {
-      return false;
     }
     const all = this.scheduler?.store?.getAll?.() || [];
     if (all.length === 0) return false;
@@ -914,7 +912,7 @@ export class LoopbackGateway {
     for (const acc of all) {
       if (acc.disabled || acc.manualDisabled) continue;
       const accRealm = acc.auth?.realm === 'global' ? 'global' : 'cn';
-      if (accRealm !== realm) continue;
+      if (realm && accRealm !== realm) continue;
       activeInRealm++;
       const mb = this.scheduler?.modelBreakers?.get(`${acc.account.uid}::${bare}`);
       if (mb && mb.cooldownUntil > now) {

@@ -1590,12 +1590,24 @@ export function renderConsoleHtml(opts = {}) {
 
     function renderModelsTable() {
       const q = (document.getElementById('modelSearch').value || '').toLowerCase();
-      const mode = document.getElementById('modelFilterMode').value || 'usable';
+      const modeSel = document.getElementById('modelFilterMode');
+      if (!window._dshModelFilterInit) {
+        const accs = state.accounts || [];
+        const activeAccs = accs.filter(a => !a.disabled && !a.manualDisabled);
+        const totalRemain = activeAccs.reduce((s, a) => s + Number(a.balance?.remain ?? a.remainCredits ?? 0), 0);
+        const isFreeUser = state.currentUser && state.currentUser.modelScope === 'free_only';
+        if (isFreeUser || (activeAccs.length > 0 && totalRemain <= 0)) {
+          modeSel.value = 'free';
+          window._dshModelFilterInit = true;
+        }
+      }
+      const mode = modeSel.value || 'usable';
       const enabledSet = new Set(state.enabledModels);
+      const hasAccountsLoaded = Array.isArray(state.accounts) && state.accounts.length > 0;
       const activeRealms = new Set((state.accounts || []).filter(a => !a.disabled && !a.manualDisabled).map(a => a.realm || 'cn'));
       const filtered = state.models.filter(m => {
         if (q && !(m.id.toLowerCase().includes(q) || (m.name||'').toLowerCase().includes(q))) return false;
-        const realmAvailable = !activeRealms.size || !m.realm || activeRealms.has(m.realm);
+        const realmAvailable = !hasAccountsLoaded || !m.realm || activeRealms.has(m.realm);
         const notBlocked = m.available !== false && !m.blocked;
         if (mode === 'usable' && (!realmAvailable || !notBlocked)) return false;
         if (mode === 'free' && ((!m.isFree && m.multiplier !== 0) || !realmAvailable || !notBlocked)) return false;
