@@ -286,8 +286,8 @@ export function renderConsoleHtml(opts = {}) {
         <button class="btn btn-green" onclick="discoverModels()">🔍 同步上游实时倍率目录</button>
         <button class="btn" onclick="saveModelsConfig()">💾 保存路由 · 过滤 · 别名</button>
         <select id="modelFilterMode" onchange="renderModelsTable()">
-          <option value="usable">✅ 仅可用（屏蔽不可用）</option>
-          <option value="free">🎁 仅免费 (x0.00)</option>
+          <option value="free" selected>🎁 仅免费可用 (x0.00)</option>
+          <option value="usable">✅ 全部可用（含收费）</option>
           <option value="all">全部模型</option>
           <option value="low">💎 超低倍率 (≤0.2x)</option>
           <option value="cn">🇨🇳 国内版 (CN)</option>
@@ -1601,7 +1601,7 @@ export function renderConsoleHtml(opts = {}) {
           window._dshModelFilterInit = true;
         }
       }
-      const mode = modeSel.value || 'usable';
+      const mode = modeSel.value || 'free';
       const enabledSet = new Set(state.enabledModels);
       const hasAccountsLoaded = Array.isArray(state.accounts) && state.accounts.length > 0;
       const activeRealms = new Set((state.accounts || []).filter(a => !a.disabled && !a.manualDisabled).map(a => a.realm || 'cn'));

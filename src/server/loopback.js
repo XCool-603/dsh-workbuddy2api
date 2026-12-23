@@ -1175,6 +1175,10 @@ export class LoopbackGateway {
         // 6. 模型列表接口 /v1/models (透出完整倍率、思考档位与可选裸模型名)
         if (req.method === 'GET' && (pathname === '/v1/models' || pathname === '/models')) {
           const includeAll = url.searchParams.get('all') === '1';
+          const onlyFree =
+            url.searchParams.get('free') === '1' ||
+            process.env.FREE_ONLY_MODELS === '1' ||
+            String(process.env.FREE_ONLY_MODELS || '').toLowerCase() === 'true';
           const ua = String(req.headers['user-agent'] || '').toLowerCase();
           const includeBare =
             url.searchParams.get('bare') === 'true' ||
@@ -1183,9 +1187,15 @@ export class LoopbackGateway {
           const catalogMap = this.getModelCatalogMap();
           const allModels = this.getModelsList(includeAll, includeBare);
           const reqUser = req._wbUser || null;
-          const visibleModels = this._isUserRestricted(reqUser)
-            ? allModels.filter((entry) => this.isModelEntryAllowedForUser(reqUser, entry, catalogMap))
-            : allModels;
+          let visibleModels = includeAll
+            ? allModels
+            : allModels.filter((entry) => !this.isModelUnusableForPool(entry?.id));
+          if (onlyFree) {
+            visibleModels = visibleModels.filter((entry) => entry?.is_free || isFreeRouteAlias(entry?.id));
+          }
+          if (this._isUserRestricted(reqUser)) {
+            visibleModels = visibleModels.filter((entry) => this.isModelEntryAllowedForUser(reqUser, entry, catalogMap));
+          }
           sendJson(res, 200, {
             object: 'list',
             data: visibleModels
