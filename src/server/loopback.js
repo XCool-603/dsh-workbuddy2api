@@ -891,10 +891,47 @@ export class LoopbackGateway {
     return out;
   }
 
+  isModelUnusableForPool(modelId) {
+    const clean = String(modelId || '').trim();
+    if (!clean || isFreeRouteAlias(clean)) return false;
+    const low = clean.toLowerCase();
+    let realm = '';
+    let bare = clean;
+    if (low.startsWith('global:')) {
+      realm = 'global';
+      bare = clean.slice('global:'.length);
+    } else if (low.startsWith('cn:')) {
+      realm = 'cn';
+      bare = clean.slice('cn:'.length);
+    } else {
+      return false;
+    }
+    const all = this.scheduler?.store?.getAll?.() || [];
+    if (all.length === 0) return false;
+    const now = Date.now();
+    let activeInRealm = 0;
+    let blockedInRealm = 0;
+    for (const acc of all) {
+      if (acc.disabled || acc.manualDisabled) continue;
+      const accRealm = acc.auth?.realm === 'global' ? 'global' : 'cn';
+      if (accRealm !== realm) continue;
+      activeInRealm++;
+      const mb = this.scheduler?.modelBreakers?.get(`${acc.account.uid}::${bare}`);
+      if (mb && mb.cooldownUntil > now) {
+        const rLow = String(mb.reason || mb.kind || '').toLowerCase();
+        if (rLow.includes('11102') || rLow.includes('not available') || rLow.includes('not supported') || rLow.includes('not_found')) {
+          blockedInRealm++;
+        }
+      }
+    }
+    return activeInRealm === 0 || blockedInRealm >= activeInRealm;
+  }
+
   isModelEntryAllowedForUser(user, entry, catalogMap = null) {
     if (!this._isUserRestricted(user)) return true;
     const id = String(entry?.id || '').trim();
     if (!id) return false;
+    if (this.isModelUnusableForPool(id)) return false;
     if (isVideoModelId(id) || isImageModelId(id) || stripModelRealmPrefix(id).toLowerCase() === 'dsh') {
       return matchesAllowedModelList(user.allowedModels, id);
     }

@@ -286,8 +286,9 @@ export function renderConsoleHtml(opts = {}) {
         <button class="btn btn-green" onclick="discoverModels()">🔍 同步上游实时倍率目录</button>
         <button class="btn" onclick="saveModelsConfig()">💾 保存路由 · 过滤 · 别名</button>
         <select id="modelFilterMode" onchange="renderModelsTable()">
-          <option value="all">全部模型</option>
+          <option value="usable">✅ 仅可用（屏蔽不可用）</option>
           <option value="free">🎁 仅免费 (x0.00)</option>
+          <option value="all">全部模型</option>
           <option value="low">💎 超低倍率 (≤0.2x)</option>
           <option value="cn">🇨🇳 国内版 (CN)</option>
           <option value="global">🌐 国际版 (Global)</option>
@@ -1589,18 +1590,23 @@ export function renderConsoleHtml(opts = {}) {
 
     function renderModelsTable() {
       const q = (document.getElementById('modelSearch').value || '').toLowerCase();
-      const mode = document.getElementById('modelFilterMode').value || 'all';
+      const mode = document.getElementById('modelFilterMode').value || 'usable';
       const enabledSet = new Set(state.enabledModels);
+      const activeRealms = new Set((state.accounts || []).filter(a => !a.disabled && !a.manualDisabled).map(a => a.realm || 'cn'));
       const filtered = state.models.filter(m => {
         if (q && !(m.id.toLowerCase().includes(q) || (m.name||'').toLowerCase().includes(q))) return false;
-        if (mode === 'free' && !m.isFree && m.multiplier !== 0) return false;
+        const realmAvailable = !activeRealms.size || !m.realm || activeRealms.has(m.realm);
+        const notBlocked = m.available !== false && !m.blocked;
+        if (mode === 'usable' && (!realmAvailable || !notBlocked)) return false;
+        if (mode === 'free' && ((!m.isFree && m.multiplier !== 0) || !realmAvailable || !notBlocked)) return false;
         if (mode === 'low' && (m.multiplier === null || m.multiplier === undefined || m.multiplier > 0.2)) return false;
         if (mode === 'cn' && m.realm !== 'cn') return false;
         if (mode === 'global' && m.realm !== 'global') return false;
         if (mode === 'reasoning' && !m.supportsReasoning && !(m.supportedEfforts && m.supportedEfforts.length)) return false;
         return true;
       });
-      document.getElementById('modelCountLabel').textContent = '显示 ' + filtered.length + ' / 共 ' + state.models.length + ' 个模型';
+      const hidden = state.models.length - filtered.length;
+      document.getElementById('modelCountLabel').textContent = '显示 ' + filtered.length + ' / 共 ' + state.models.length + ' 个模型' + (hidden > 0 ? '（已屏蔽 ' + hidden + ' 个）' : '');
       document.getElementById('modelsTbody').innerHTML = filtered.map(m => {
         const caps = [];
         if (m.supportsImages) caps.push('视觉');
