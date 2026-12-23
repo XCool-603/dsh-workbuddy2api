@@ -118,6 +118,8 @@ export class Scheduler {
     this.wafIPGate = new WafIPGate();
     this.degradeGate = new DegradeGate();
     this._executedScheduleSlots = new Set();
+    this.checkinRecords = new Map(); // uid -> { date, ok, status, message, updatedAt }
+    this.checkinHistory = []; // persisted run history (last 60)
 
     const dshHome = options.dshHome || accountStore?.dshHome || '';
     this.statePath = options.statePath === false
@@ -165,6 +167,15 @@ export class Scheduler {
       }
       if (typeof raw.welfareCatchupDate === 'string') {
         this._welfareCatchupDate = raw.welfareCatchupDate;
+      }
+      if (raw.checkinRecords && typeof raw.checkinRecords === 'object') {
+        const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+        for (const [uid, rec] of Object.entries(raw.checkinRecords)) {
+          if (rec && rec.date === todayCST) this.checkinRecords.set(uid, rec);
+        }
+      }
+      if (Array.isArray(raw.checkinHistory)) {
+        this.checkinHistory = raw.checkinHistory.slice(-60);
       }
     } catch (err) {
       console.warn('[scheduler] 读取持久化运行状态异常:', err.message);
@@ -284,6 +295,11 @@ export class Scheduler {
           modelCosts[k] = v;
         }
       }
+      const checkinRecords = {};
+      const todayCST = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      for (const [uid, rec] of this.checkinRecords.entries()) {
+        if (rec && rec.date === todayCST) checkinRecords[uid] = rec;
+      }
       const payload = {
         savedAt: now,
         degradeUntil: this.degradeGate.active(now) ? this.degradeGate.until : 0,
@@ -291,7 +307,9 @@ export class Scheduler {
         modelBreakers,
         accountCredits,
         modelCosts,
-        welfareCatchupDate: this._welfareCatchupDate
+        welfareCatchupDate: this._welfareCatchupDate,
+        checkinRecords,
+        checkinHistory: this.checkinHistory.slice(-60)
       };
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
       const tmpPath = `${this.statePath}.tmp`;
@@ -1568,6 +1586,51 @@ export class Scheduler {
     return results;
   }
 
+  recordCheckinResult(uid, res) {
+    if (!uid || !res) return;
+    const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const ok = Boolean(res.ok || res.status === 'OK' || res.status === 'SUCCESS' || res.status === 'ALREADY');
+    this.checkinRecords.set(uid, {
+      date: todayCST,
+      ok,
+      status: res.status || (ok ? 'SUCCESS' : 'FAIL'),
+      message: res.message || res.error || '',
+      updatedAt: Date.now()
+    });
+    this._scheduleSaveState();
+  }
+
+  recordCheckinRun(trigger, results = []) {
+    const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    let ok = 0, already = 0, fail = 0, skipped = 0;
+    const details = [];
+    for (const r of results) {
+      const st = String(r.status || '').toUpperCase();
+      if (st === 'ALREADY') already++;
+      else if (st === 'SKIPPED') skipped++;
+      else if (r.ok || st === 'OK' || st === 'SUCCESS') ok++;
+      else fail++;
+      details.push({ uid: r.uid, nickname: r.nickname || '', status: r.status || (r.ok ? 'OK' : 'FAIL'), message: r.message || r.error || '' });
+    }
+    this.checkinHistory.push({ dateCST: todayCST, at: Date.now(), trigger, total: results.length, ok, already, fail, skipped, details });
+    if (this.checkinHistory.length > 60) {
+      this.checkinHistory = this.checkinHistory.slice(-60);
+    }
+    this._scheduleSaveState();
+  }
+
+  hasPendingCNCheckinToday() {
+    const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    let pending = 0;
+    for (const acc of this.store.getAll()) {
+      if (acc.disabled || acc.auth?.realm === 'global' || !acc.auth?.accessToken) continue;
+      const rec = this.checkinRecords.get(acc.account.uid);
+      if (rec && rec.date === todayCST && rec.ok) continue;
+      pending++;
+    }
+    return pending;
+  }
+
   /**
    * 对全量账号批量吃满全套福利（签到+活跃+礼包+补偿+猫猫+连登+抽奖）
    */
@@ -1577,12 +1640,18 @@ export class Scheduler {
     for (const acc of accounts) {
       try {
         const res = await claimAllWelfare(acc);
-        results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ...res });
+        const chkRes = res?.checkinStatus
+          ? { ok: res.checkinStatus === 'OK' || res.checkinStatus === 'ALREADY', status: res.checkinStatus, message: res.checkinMessage || '' }
+          : null;
+        if (chkRes) this.recordCheckinResult(acc.account.uid, chkRes);
+        results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ok: chkRes ? chkRes.ok : true, status: chkRes?.status || 'OK', ...res });
       } catch (err) {
-        results.push({ uid: acc.account.uid, nickname: acc.account.nickname, status: 'error', error: err.message });
+        this.recordCheckinResult(acc.account.uid, { ok: false, status: 'ERROR', message: err.message });
+        results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ok: false, status: 'error', error: err.message });
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
+    this.recordCheckinRun('auto_welfare', results);
     await this.syncAllCredits().catch(() => {});
     return results;
   }
@@ -1590,17 +1659,34 @@ export class Scheduler {
   /**
    * 对全量账号批量执行每日签到
    */
-  async runAllSignin() {
+  async runAllSignin(onlyPending = false, trigger = 'manual') {
+    const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
     const accounts = this.store.getAll().filter((a) => !a.disabled);
     const results = [];
     for (const acc of accounts) {
+      if (acc.auth?.realm === 'global') {
+        const sk = { uid: acc.account.uid, nickname: acc.account.nickname, ok: true, status: 'SKIPPED', message: '国际版无每日签到活动' };
+        this.recordCheckinResult(acc.account.uid, sk);
+        results.push(sk);
+        continue;
+      }
+      if (onlyPending) {
+        const rec = this.checkinRecords.get(acc.account.uid);
+        if (rec && rec.date === todayCST && rec.ok) continue;
+      }
       try {
         const res = await performCheckin(acc);
+        this.recordCheckinResult(acc.account.uid, res);
         results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ...res });
       } catch (err) {
-        results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ok: false, error: err.message });
+        const er = { ok: false, status: 'ERROR', message: err.message };
+        this.recordCheckinResult(acc.account.uid, er);
+        results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ...er });
       }
       await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!onlyPending || results.length > 0) {
+      this.recordCheckinRun(trigger, results);
     }
     await this.syncAllCredits().catch(() => {});
     return results;
@@ -1679,7 +1765,7 @@ export class Scheduler {
       Promise.resolve().then(fn).catch((e) => console.warn(`[scheduler] 定时排程(${tag})异常:`, e.message));
     };
 
-    if (sched.checkinEnabled !== false && cfg.autoCheckin !== false && (sched.checkinHours || [9, 21]).includes(hour)) {
+    if (sched.checkinEnabled !== false && cfg.autoCheckin !== false && (sched.checkinHours || [0, 9, 13, 18, 21]).includes(hour)) {
       oncePerSlot('checkin', () => this.runAllWelfare());
     }
     if (sched.travelEnabled !== false && cfg.autoTravel !== false && (sched.travelHours || [9, 21]).includes(hour)) {
@@ -1736,6 +1822,19 @@ export class Scheduler {
       if (this.creditSyncTimer.unref) this.creditSyncTimer.unref();
     }
 
+    if (!this.checkinRetryTimer) {
+      this.checkinRetryTimer = setInterval(async () => {
+        const cfg = this.configStore ? this.configStore.getAll() : {};
+        if (cfg.autoCheckin === false || cfg.schedule?.checkinEnabled === false) return;
+        const pending = this.hasPendingCNCheckinToday();
+        if (pending > 0) {
+          console.log(`[scheduler] 自动补签巡检：发现 ${pending} 个 CN 账号今日尚未成功签到，执行补签...`);
+          await this.runAllSignin(true, 'auto_retry').catch(() => {});
+        }
+      }, 30 * 60 * 1000);
+      if (this.checkinRetryTimer.unref) this.checkinRetryTimer.unref();
+    }
+
     if (!this.keepaliveTimer) {
       this.keepaliveTimer = setInterval(async () => {
         const cfg = this.configStore ? this.configStore.getAll() : {};
@@ -1761,6 +1860,10 @@ export class Scheduler {
     if (this.scheduleTimer) {
       clearInterval(this.scheduleTimer);
       this.scheduleTimer = null;
+    }
+    if (this.checkinRetryTimer) {
+      clearInterval(this.checkinRetryTimer);
+      this.checkinRetryTimer = null;
     }
     if (this.autoTimer) {
       clearInterval(this.autoTimer);

@@ -304,6 +304,7 @@ export function registerWebRoutes(ctx, deps) {
       status: res.status || (res.ok ? 'SUCCESS' : 'FAIL'),
       message: res.message || ''
     });
+    scheduler.recordCheckinResult?.(uid, res);
   }
 
   async function getAccountBalance(account, force = false) {
@@ -765,7 +766,34 @@ export function registerWebRoutes(ctx, deps) {
       }
     },
 
-    // 11. 每日签到 (支持单号或全量签到)
+    // 11. 每日签到 (支持单号或全量签到) + 签到记录查询
+    {
+      path: '/plugins/dsh-workbuddy2api/checkin/history',
+      handler: async (_req, res) => {
+        const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+        const cfg = configStore ? configStore.getAll() : {};
+        const hours = cfg.schedule?.checkinHours || [0, 9, 13, 18, 21];
+        const accounts = store.getAll().map((a) => {
+          const rec = scheduler.checkinRecords?.get(a.account.uid) || checkinStateMap.get(a.account.uid);
+          return {
+            uid: a.account.uid,
+            nickname: a.account.nickname || '',
+            realm: a.auth?.realm === 'global' ? 'global' : 'cn',
+            disabled: Boolean(a.disabled),
+            checkin: rec && rec.date === todayCST ? rec : null
+          };
+        });
+        const history = Array.isArray(scheduler.checkinHistory) ? [...scheduler.checkinHistory].reverse() : [];
+        sendJson(res, 200, {
+          ok: true,
+          hours,
+          pendingToday: scheduler.hasPendingCNCheckinToday?.() || 0,
+          retryIntervalMinutes: 30,
+          accounts,
+          history
+        });
+      }
+    },
     {
       path: '/plugins/dsh-workbuddy2api/checkin',
       handler: async (req, res) => {
@@ -784,6 +812,7 @@ export function registerWebRoutes(ctx, deps) {
               results.push({ uid: acc.account.uid, nickname: acc.account.nickname, ...errRes });
             }
           }
+          scheduler.recordCheckinRun?.('manual', results);
           invalidateBalance();
           sendJson(res, 200, { ok: true, results, message: `已完成 ${results.length} 个账号签到巡检` });
           return;
@@ -796,6 +825,7 @@ export function registerWebRoutes(ctx, deps) {
         }
         const result = await performCheckin(target);
         markCheckinState(target.account.uid, result);
+        scheduler.recordCheckinRun?.('manual_single', [{ uid: target.account.uid, nickname: target.account.nickname, ...result }]);
         invalidateBalance(target.account.uid);
         sendJson(res, 200, result);
       }
