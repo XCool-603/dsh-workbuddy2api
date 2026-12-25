@@ -411,6 +411,16 @@ export function registerWebRoutes(ctx, deps) {
             expiresAt: a.auth.expiresAt,
             updatedAt: a.updatedAt,
             balance: bal,
+            hasProxy: Boolean(String(a.proxy || a.auth?.proxy || '').trim()),
+            proxy: (() => {
+              const raw = String(a.proxy || a.auth?.proxy || '').trim();
+              if (!raw) return '';
+              try {
+                const u = new URL(raw);
+                if (u.username || u.password) { u.username = '***'; u.password = ''; }
+                return u.toString();
+              } catch (_) { return '***'; }
+            })(),
             checkinState: chk && chk.date === todayCST ? chk : null
           };
         }));
@@ -767,6 +777,47 @@ export function registerWebRoutes(ctx, deps) {
     },
 
     // 11. 每日签到 (支持单号或全量签到) + 签到记录查询
+    {
+      path: '/plugins/dsh-workbuddy2api/account/proxy',
+      handler: async (req, res) => {
+        const body = await parseJsonBody(req);
+        const uid = String(body.uid || '').trim();
+        const proxy = String(body.proxy || '').trim();
+        if (!uid) {
+          sendJson(res, 400, { ok: false, error: '缺少 uid' });
+          return;
+        }
+        if (proxy) {
+          try {
+            const u = new URL(proxy);
+            if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) {
+              sendJson(res, 400, { ok: false, error: `不支持的代理协议 ${u.protocol}` });
+              return;
+            }
+          } catch (_) {
+            sendJson(res, 400, { ok: false, error: '无效的代理 URL' });
+            return;
+          }
+        }
+        const acc = store.get(uid);
+        if (!acc) {
+          sendJson(res, 404, { ok: false, error: '未找到该账号' });
+          return;
+        }
+        acc.proxy = proxy;
+        if (acc.auth) acc.auth.proxy = proxy;
+        store.upsert(acc);
+        let masked = '';
+        if (proxy) {
+          try {
+            const u = new URL(proxy);
+            if (u.username || u.password) { u.username = '***'; u.password = ''; }
+            masked = u.toString();
+          } catch (_) { masked = '***'; }
+        }
+        sendJson(res, 200, { ok: true, uid, hasProxy: Boolean(proxy), proxy: masked });
+      }
+    },
     {
       path: '/plugins/dsh-workbuddy2api/checkin/history',
       handler: async (_req, res) => {
