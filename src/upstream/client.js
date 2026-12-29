@@ -25,6 +25,7 @@ import { prepareMessagesWithVision } from './vision.js';
 import { isVideoModel, executeVideoChatBridge } from './video.js';
 import { isInvalidImageData, isModelBlockedBody } from './hint.js';
 import { ModelCatalogEnricher } from './model-catalog.js';
+import { detectSystemProxy, proxyFetch } from './proxy-fetch.js';
 
 const CLIENT_VERSION = '5.11.3';
 const CLI_VERSION = '2.176.0';
@@ -118,7 +119,13 @@ export class UpstreamClient {
       return out;
     }
     const fallback = String(this.configStore?.get?.('proxy') || this.proxy || '').trim();
-    return fallback ? [this._expandProxyTemplate(fallback, uid)] : [];
+    if (fallback) return [this._expandProxyTemplate(fallback, uid)];
+    // 国际版 (global) 在未显式配置代理时，自动读取 Windows 系统代理或系统环境变量，开箱即用；CN 保持直连
+    if (isGlobal) {
+      const sysProxy = detectSystemProxy();
+      if (sysProxy) return [sysProxy];
+    }
+    return [];
   }
 
   _proxyForAccount(account) {
@@ -158,10 +165,8 @@ export class UpstreamClient {
   async _fetchForAccount(account, url, init = {}) {
     const proxyUrl = this._proxyForAccount(account);
     if (!proxyUrl) return fetch(url, init);
-    const dispatcher = await this._getProxyDispatcher(proxyUrl);
-    if (!dispatcher) return fetch(url, init);
     try {
-      const res = await fetch(url, { ...init, dispatcher });
+      const res = await proxyFetch(url, init, proxyUrl);
       if (res && res.status === 403) {
         this.rotateProxyForAccount(account);
       }
