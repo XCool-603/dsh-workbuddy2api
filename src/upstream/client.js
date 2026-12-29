@@ -87,6 +87,15 @@ export class UpstreamClient {
     if (acctRaw) {
       return this._parseProxyList(acctRaw).map((p) => this._expandProxyTemplate(p, uid));
     }
+    const isGlobal = account?.auth?.realm === 'global';
+    const allRealms =
+      this.configStore?.get?.('proxyPoolAllRealms') === true ||
+      process.env.PROXY_POOL_ALL_REALMS === '1' ||
+      String(process.env.PROXY_POOL_ALL_REALMS || '').toLowerCase() === 'true';
+    if (!isGlobal && !allRealms) {
+      const fallback = String(this.configStore?.get?.('proxy') || this.proxy || '').trim();
+      return fallback ? [this._expandProxyTemplate(fallback, uid)] : [];
+    }
     const poolRaw =
       this.configStore?.get?.('proxyPool') ||
       process.env.PROXY_POOL ||

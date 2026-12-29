@@ -802,7 +802,7 @@ export class Scheduler {
       case ErrKind.SESSION_DEAD:
         cooldownMs = 7200000;
         this.alertManager?.notifyAuthFailed(uid, nick, message);
-        if (cb.failures >= 2 && typeof this.store.setAutoDisabled === 'function') {
+        if (cb.failures >= 3 && typeof this.store.setAutoDisabled === 'function') {
           this.store.setAutoDisabled(uid, true, `凭证失效(401/12153): ${String(message).slice(0, 80)}`);
           this.alertManager?.notifyBan(uid, nick, '连续 401/12153 会话失效自动禁用');
         }
