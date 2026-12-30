@@ -1825,7 +1825,8 @@ try {
 
   // (b) fetchBalance 对 0 积分国际版新号自动激活 /billing/ide/trial 并解析 *Precise 小数积分
   let trialActivated14 = false;
-  testCli14._fetchForAccount = async (_acc, url) => {
+  const origFetch14 = globalThis.fetch;
+  globalThis.fetch = async (url) => {
     const u = String(url);
     if (u.includes('/billing/ide/trial')) {
       trialActivated14 = true;
@@ -1862,8 +1863,13 @@ try {
       }
     };
   };
-  const newGlobalAcc = { account: { uid: 'u-gl-new-0', nickname: 'newgl' }, auth: { realm: 'global', accessToken: 'tok-new' } };
-  const autoBal = await testCli14.fetchBalance(newGlobalAcc);
+  let autoBal;
+  try {
+    const newGlobalAcc = { account: { uid: 'u-gl-new-0', nickname: 'newgl' }, auth: { realm: 'global', accessToken: 'tok-new' } };
+    autoBal = await testCli14.fetchBalance(newGlobalAcc);
+  } finally {
+    globalThis.fetch = origFetch14;
+  }
   assert.strictEqual(trialActivated14, true, '0 积分国际版新号查余额时应自动触发 /billing/ide/trial 激活');
   assert.strictEqual(autoBal.remain, 0.85, '必须精确解析 CycleCapacityRemainPrecise 小数余额 (0.85) 而非截断为 0');
 

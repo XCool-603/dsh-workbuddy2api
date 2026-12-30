@@ -25,7 +25,6 @@ import { prepareMessagesWithVision } from './vision.js';
 import { isVideoModel, executeVideoChatBridge } from './video.js';
 import { isInvalidImageData, isModelBlockedBody } from './hint.js';
 import { ModelCatalogEnricher } from './model-catalog.js';
-import { detectSystemProxy, proxyFetch } from './proxy-fetch.js';
 import { claimGlobalTrial } from './trial.js';
 
 const CLIENT_VERSION = '5.11.3';
@@ -58,7 +57,6 @@ function parseCSTDateMs(str) {
 export class UpstreamClient {
   constructor(options = {}) {
     this.configStore = options.configStore || null;
-    this.proxy = options.proxy || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
     this.customUA = options.userAgent || '';
     this.onTokenRefresh = options.onTokenRefresh || null;
     this.deviceTokenPath = options.deviceTokenPath || process.env.WB_DEVICE_TOKEN_FILE || '';
@@ -66,116 +64,6 @@ export class UpstreamClient {
     this._deviceTokenCache = { path: '', token: '', readAt: 0 };
     this.modelCatalog = options.modelCatalog || new ModelCatalogEnricher({ dshHome: options.dshHome });
     this.refreshFlights = new Map();
-    this._proxyAgents = new Map();
-    this._proxyOffsets = new Map();
-  }
-
-  _parseProxyList(raw) {
-    return String(raw || '')
-      .split(/[,;\r\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-
-  _expandProxyTemplate(proxyUrl, uid) {
-    if (!proxyUrl || !proxyUrl.includes('{uid}')) return proxyUrl;
-    const safe = String(uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'default';
-    return proxyUrl.replaceAll('{uid}', safe);
-  }
-
-  _effectiveProxiesForAccount(account) {
-    const uid = String(account?.account?.uid || '').trim();
-    const acctRaw = String(account?.proxy || account?.auth?.proxy || '').trim();
-    if (acctRaw) {
-      return this._parseProxyList(acctRaw).map((p) => this._expandProxyTemplate(p, uid));
-    }
-    const isGlobal = account?.auth?.realm === 'global';
-    const allRealms =
-      this.configStore?.get?.('proxyPoolAllRealms') === true ||
-      process.env.PROXY_POOL_ALL_REALMS === '1' ||
-      String(process.env.PROXY_POOL_ALL_REALMS || '').toLowerCase() === 'true';
-    if (!isGlobal && !allRealms) {
-      const fallback = String(this.configStore?.get?.('proxy') || this.proxy || '').trim();
-      return fallback ? [this._expandProxyTemplate(fallback, uid)] : [];
-    }
-    const poolRaw =
-      this.configStore?.get?.('proxyPool') ||
-      process.env.PROXY_POOL ||
-      process.env.WB2A_PROXY_POOL ||
-      '';
-    const pool = Array.isArray(poolRaw)
-      ? poolRaw.map((s) => String(s || '').trim()).filter(Boolean)
-      : this._parseProxyList(poolRaw);
-    if (pool.length > 0) {
-      let hash = 2166136261;
-      for (let i = 0; i < uid.length; i++) {
-        hash ^= uid.charCodeAt(i);
-        hash = Math.imul(hash, 16777619) >>> 0;
-      }
-      const start = uid ? hash % pool.length : 0;
-      const out = [];
-      for (let i = 0; i < pool.length; i++) {
-        out.push(this._expandProxyTemplate(pool[(start + i) % pool.length], uid));
-      }
-      return out;
-    }
-    const fallback = String(this.configStore?.get?.('proxy') || this.proxy || '').trim();
-    if (fallback) return [this._expandProxyTemplate(fallback, uid)];
-    // 国际版 (global) 在未显式配置代理时，自动读取 Windows 系统代理或系统环境变量，开箱即用；CN 保持直连
-    if (isGlobal) {
-      const sysProxy = detectSystemProxy();
-      if (sysProxy) return [sysProxy];
-    }
-    return [];
-  }
-
-  _proxyForAccount(account) {
-    const list = this._effectiveProxiesForAccount(account);
-    if (list.length === 0) return '';
-    const uid = String(account?.account?.uid || '').trim();
-    if (list.length === 1 || !uid) return list[0];
-    const offset = this._proxyOffsets.get(uid) || 0;
-    return list[offset % list.length];
-  }
-
-  rotateProxyForAccount(account) {
-    const uid = String(account?.account?.uid || '').trim();
-    const list = this._effectiveProxiesForAccount(account);
-    if (!uid || list.length <= 1) return false;
-    const next = ((this._proxyOffsets.get(uid) || 0) + 1) % list.length;
-    this._proxyOffsets.set(uid, next);
-    return true;
-  }
-
-  async _getProxyDispatcher(proxyUrl) {
-    if (!proxyUrl) return undefined;
-    if (this._proxyAgents.has(proxyUrl)) return this._proxyAgents.get(proxyUrl);
-    try {
-      const mod = await import('undici');
-      const AgentCtor = mod?.ProxyAgent || mod?.default?.ProxyAgent;
-      if (typeof AgentCtor === 'function') {
-        const agent = new AgentCtor(proxyUrl);
-        this._proxyAgents.set(proxyUrl, agent);
-        return agent;
-      }
-    } catch (_) {}
-    this._proxyAgents.set(proxyUrl, undefined);
-    return undefined;
-  }
-
-  async _fetchForAccount(account, url, init = {}) {
-    const proxyUrl = this._proxyForAccount(account);
-    if (!proxyUrl) return fetch(url, init);
-    try {
-      const res = await proxyFetch(url, init, proxyUrl);
-      if (res && res.status === 403) {
-        this.rotateProxyForAccount(account);
-      }
-      return res;
-    } catch (err) {
-      this.rotateProxyForAccount(account);
-      throw err;
-    }
   }
 
   readDeviceToken() {
@@ -433,9 +321,9 @@ export class UpstreamClient {
     const url = `${base}${TOKEN_REFRESH_PATH}`;
     const headers = this.buildHeaders(account, false);
     headers['X-Refresh-Token'] = account.auth.refreshToken;
-    headers['X-Auth-Refresh-Source'] = 'workbuddy';
+    headers['X-Auth-Refresh-Source'] = 'plugin';
 
-    const res = await this._fetchForAccount(account, url, {
+    const res = await fetch(url, {
       method: 'POST',
       headers,
       signal: AbortSignal.timeout(15000)
@@ -481,7 +369,7 @@ export class UpstreamClient {
     const doRequest = async (path) => {
       const url = `${base}${path}`;
       const nowCst = Date.now();
-      const res = await this._fetchForAccount(account, url, {
+      const res = await fetch(url, {
         method: 'POST',
         headers: this.buildHeaders(account, false),
         body: JSON.stringify({
@@ -760,14 +648,14 @@ export class UpstreamClient {
     };
 
     const probeGet = async (path) => {
-      let res = await this._fetchForAccount(account, `${base}${path}`, {
+      let res = await fetch(`${base}${path}`, {
         headers: this.buildHeaders(account, false),
         signal: AbortSignal.timeout(10000)
       });
       if (res.status === 401 && account.auth?.refreshToken) {
         try {
           await this.refreshToken(account);
-          res = await this._fetchForAccount(account, `${base}${path}`, {
+          res = await fetch(`${base}${path}`, {
             headers: this.buildHeaders(account, false),
             signal: AbortSignal.timeout(10000)
           });
@@ -855,7 +743,7 @@ export class UpstreamClient {
       headers['Content-Encoding'] = 'gzip';
     }
 
-    let res = await this._fetchForAccount(account, url, {
+    let res = await fetch(url, {
       method: 'POST',
       headers,
       body: postBody,
@@ -863,6 +751,7 @@ export class UpstreamClient {
     });
 
     // 若返回 401，尝试刷新 Token 后重试一次
+    let refreshErrMsg = '';
     if (res.status === 401 && account.auth?.refreshToken) {
       try {
         await this.refreshToken(account);
@@ -870,13 +759,16 @@ export class UpstreamClient {
         if (headers['Content-Encoding'] === 'gzip') {
           retryHeaders['Content-Encoding'] = 'gzip';
         }
-        res = await this._fetchForAccount(account, url, {
+        res = await fetch(url, {
           method: 'POST',
           headers: retryHeaders,
           body: postBody,
           signal
         });
-      } catch (_) {}
+      } catch (rerr) {
+        refreshErrMsg = rerr?.message || String(rerr);
+        console.warn(`[upstream] chatStream 401 自动刷新 Token 失败 (${account.account?.uid}): ${refreshErrMsg}`);
+      }
     }
 
     if (!res.ok) {
@@ -890,7 +782,7 @@ export class UpstreamClient {
         try {
           const trialRes = await claimGlobalTrial(account, this);
           if (trialRes?.ok) {
-            const retryTrialRes = await this._fetchForAccount(account, url, {
+            const retryTrialRes = await fetch(url, {
               method: 'POST',
               headers: this.buildHeaders(account, true, chatMeta),
               body: postBody,
@@ -919,7 +811,7 @@ export class UpstreamClient {
         );
         const degradedBody = { ...upstreamBody, messages: degradedMsgs };
         try {
-          const degRes = await this._fetchForAccount(account, url, {
+          const degRes = await fetch(url, {
             method: 'POST',
             headers: this.buildHeaders(account, true, chatMeta),
             body: JSON.stringify(degradedBody),
@@ -943,7 +835,9 @@ export class UpstreamClient {
         ok: false,
         status: res.status,
         kind,
-        message: errText || `上游返回 HTTP ${res.status}`
+        message: refreshErrMsg && res.status === 401
+          ? `${errText || `上游返回 HTTP ${res.status}`} (auto-refresh failed: ${refreshErrMsg})`
+          : (errText || `上游返回 HTTP ${res.status}`)
       };
     }
 

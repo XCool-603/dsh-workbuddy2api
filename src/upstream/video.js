@@ -3,7 +3,6 @@
  */
 
 import { CN_CHAT_BASE, GLOBAL_BASE, VIDEO_GENERATIONS_PATH } from '../constants.js';
-import { fetchWithAutoProxy } from './proxy-fetch.js';
 
 /**
  * 判断是否为视频生成大模型
@@ -74,7 +73,7 @@ export async function executeVideoChatBridge(account, model, messages, onChunk) 
 
   onChunk?.(`🎬 正在提交 ${normalizedModel} 视频生成任务...\n\n提示词: "${prompt}"\n\n`);
 
-  const createRes = await fetchWithAutoProxy(`${base}${VIDEO_GENERATIONS_PATH}`, {
+  const createRes = await fetch(`${base}${VIDEO_GENERATIONS_PATH}`, {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${account.auth.accessToken}`,
@@ -84,7 +83,7 @@ export async function executeVideoChatBridge(account, model, messages, onChunk) 
       'User-Agent': 'WorkBuddy/5.11.3'
     },
     body: JSON.stringify(reqBody)
-  }, account);
+  });
 
   const createData = await createRes.json().catch(() => ({}));
   if (!createRes.ok || (createData.code !== 0 && createData.code !== 200)) {
@@ -103,14 +102,14 @@ export async function executeVideoChatBridge(account, model, messages, onChunk) 
   while (Date.now() - startTime < 180000) {
     await new Promise((r) => setTimeout(r, 4000));
     try {
-      const queryRes = await fetchWithAutoProxy(`${base}${VIDEO_GENERATIONS_PATH}/${taskId}`, {
+      const queryRes = await fetch(`${base}${VIDEO_GENERATIONS_PATH}/${taskId}`, {
         headers: {
           'Authorization': `Bearer ${account.auth.accessToken}`,
           'X-User-Id': account.account?.uid || '',
           'Origin': base,
           'User-Agent': 'WorkBuddy/5.11.3'
         }
-      }, account);
+      });
       const queryData = await queryRes.json().catch(() => ({}));
       const status = queryData.data?.status || queryData.status;
 

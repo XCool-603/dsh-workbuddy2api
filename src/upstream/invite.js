@@ -3,7 +3,6 @@
  */
 
 import { CN_BILLING_BASE, GLOBAL_BASE } from '../constants.js';
-import { fetchWithAutoProxy } from './proxy-fetch.js';
 
 const INVITATION_V2_PREFIX = '/activity/workbuddy/invitation/v2';
 
@@ -64,19 +63,14 @@ export const defaultInviteUrl = buildInviteUrl;
 
 async function fetchJsonWithRefresh(url, options, account, client) {
   const exec = async () => {
-    const res = await fetchWithAutoProxy(
-      url,
-      {
-        ...options,
-        headers: {
-          ...(options.headers || {}),
-          'Authorization': `Bearer ${account.auth.accessToken}`
-        },
-        signal: AbortSignal.timeout(10000)
+    const res = await fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        'Authorization': `Bearer ${account.auth.accessToken}`
       },
-      account,
-      client
-    );
+      signal: AbortSignal.timeout(10000)
+    });
     const json = await res.json().catch(() => ({}));
     return { res, json };
   };

@@ -48,7 +48,7 @@ export async function executeImageRequest(client, account, req = {}, isEdit = fa
 
   for (let i = 0; i < bases.length; i++) {
     const url = `${bases[i]}${apiPath}`;
-    const res = await client._fetchForAccount(account, url, {
+    const res = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),

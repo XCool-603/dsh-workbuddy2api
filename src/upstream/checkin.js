@@ -8,12 +8,11 @@ import {
   DAILY_CHECKIN_PATH_CN,
   GLOBAL_TRIAL_PATH
 } from '../constants.js';
-import { fetchWithAutoProxy } from './proxy-fetch.js';
 
 /**
  * 为指定账号执行每日签到或福利领取
  */
-export async function performCheckin(account, fetchFn = null) {
+export async function performCheckin(account, fetchFn = fetch) {
   if (!account || !account.auth?.accessToken) {
     return { ok: false, status: 'NO_TOKEN', message: '账号未登录或无有效令牌' };
   }
@@ -30,10 +29,7 @@ export async function performCheckin(account, fetchFn = null) {
       await new Promise((r) => setTimeout(r, attempt * 800));
     }
     try {
-      const doFetch = fetchFn
-        ? fetchFn
-        : (u, opts) => fetchWithAutoProxy(u, { ...opts, signal: AbortSignal.timeout(12000) }, account);
-      const res = await doFetch(url, {
+      const res = await fetchFn(url, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${account.auth.accessToken}`,
