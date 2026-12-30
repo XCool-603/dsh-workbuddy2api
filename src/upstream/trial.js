@@ -3,6 +3,7 @@
  */
 
 import { GLOBAL_BASE, GLOBAL_TRIAL_PATH } from '../constants.js';
+import { fetchWithAutoProxy } from './proxy-fetch.js';
 
 export async function claimGlobalTrial(account, client) {
   if (!account || account.auth?.realm !== 'global') {
@@ -21,12 +22,17 @@ export async function claimGlobalTrial(account, client) {
           'Referer': `${GLOBAL_BASE}/`
         };
 
-    const res = await fetch(`${GLOBAL_BASE}${GLOBAL_TRIAL_PATH}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({}),
-      signal: AbortSignal.timeout(10000)
-    });
+    const res = await fetchWithAutoProxy(
+      `${GLOBAL_BASE}${GLOBAL_TRIAL_PATH}`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(12000)
+      },
+      account,
+      client
+    );
     const data = await res.json().catch(() => ({}));
     return { res, data };
   };

@@ -8,6 +8,8 @@ import { ErrKind } from '../constants.js';
 import { runTravelForAccount } from '../upstream/travel.js';
 import { claimAllWelfare, claimGift, claimCompensation } from '../upstream/growth.js';
 import { performCheckin } from '../upstream/checkin.js';
+import { claimGlobalTrial } from '../upstream/trial.js';
+import { fetchWithAutoProxy } from '../upstream/proxy-fetch.js';
 import { runAllGrowthTasks, runNightCatTask, isCSTNightWindow } from '../upstream/tasks.js';
 import { runSchoolActivity } from '../upstream/school.js';
 import { getNextMidnightCSTMs } from '../upstream/hint.js';
@@ -28,6 +30,7 @@ const DEFAULT_COST_EXPLORE_MS = 30 * 60 * 1000;
 const DEFAULT_IDLE_WEIGHT_PER_HOUR = 0.5;
 const DEFAULT_IDLE_WEIGHT_MAX = 5.0;
 const COMP_RECOVERY_COOLDOWN_MS = 30 * 60 * 1000;
+const MAX_LEASE_HOLD_MS = 5 * 60 * 1000;
 
 function stripModelRealm(model = '') {
   return String(model).replace(/^(cn|global|solo|trae):/i, '');
@@ -101,6 +104,8 @@ export class Scheduler {
     this.modelBreakers = new Map();   // `${uid}::${bareModel}` -> { failures, cooldownUntil, kind, reason }
     this.routeModelBreakers = new Map(); // fullOrBareModel -> cooldownUntil (多模型路由级别熔断)
     this.inFlight = new Map();        // uid -> current concurrent count
+    this._activeLeases = new Map();   // uid -> Set<{ id, acquiredAt }>
+    this._leaseSeq = 0;
     this.inFlightRequests = new Map();// reqId -> { id, uid, nickname, realm, model, rate, mode, startedAt }
     this.accountCredits = new Map();  // uid -> { remain, expiringRemain, earliestExpireAt, updatedAt }
     this.modelCosts = new Map();      // `${uid}::${bareModel}` -> { costPer1k, observedAt }
@@ -514,7 +519,37 @@ export class Scheduler {
     return account?.auth?.realm === 'global' ? maxInFlightGlobal : maxInFlightCN;
   }
 
+  _pruneStaleLeases(uid, now = Date.now()) {
+    const set = this._activeLeases.get(uid);
+    if (!set || set.size === 0) {
+      if (this.inFlight.has(uid) && (!set || set.size === 0)) {
+        // 兼容直接测试修改 inFlight 的场景：仅当 _activeLeases 曾管理过该 uid 时同步清空
+        if (set) {
+          this._activeLeases.delete(uid);
+          this.inFlight.delete(uid);
+        }
+      }
+      return;
+    }
+    let pruned = false;
+    for (const lease of set) {
+      if (now - lease.acquiredAt > MAX_LEASE_HOLD_MS) {
+        set.delete(lease);
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      if (set.size === 0) {
+        this._activeLeases.delete(uid);
+        this.inFlight.delete(uid);
+      } else {
+        this.inFlight.set(uid, set.size);
+      }
+    }
+  }
+
   getInFlight(uid) {
+    this._pruneStaleLeases(uid);
     return this.inFlight.get(uid) || 0;
   }
 
@@ -555,31 +590,75 @@ export class Scheduler {
   }
 
   /**
-   * 申请账号槽位租约
+   * 申请账号槽位租约令牌（返回幂等租约对象或 null，超时自动回收防永久死锁）
    */
-  acquire(account) {
-    if (this.isAccountUnavailable(account)) return false;
+  acquireLease(account) {
+    if (this.isAccountUnavailable(account)) return null;
     const uid = account.account?.uid;
-    if (!uid) return false;
+    if (!uid) return null;
+    const now = Date.now();
+    this._pruneStaleLeases(uid, now);
     const current = this.inFlight.get(uid) || 0;
     const limit = this.getLimitForAccount(account);
     if (current >= limit) {
-      return false;
+      return null;
     }
+    let set = this._activeLeases.get(uid);
+    if (!set) {
+      set = new Set();
+      this._activeLeases.set(uid, set);
+    }
+    const lease = { id: ++this._leaseSeq, uid, acquiredAt: now, released: false };
+    set.add(lease);
     this.inFlight.set(uid, current + 1);
-    this.lastUsedAt.set(uid, Date.now());
+    this.lastUsedAt.set(uid, now);
     this._pickSeq += 1;
     this.usedSeq.set(uid, this._pickSeq);
-    return true;
+    return lease;
   }
 
   /**
-   * 释放账号槽位租约并唤醒排队等待者
+   * 申请账号槽位租约（兼容布尔返回值）
    */
-  release(account) {
+  acquire(account) {
+    return Boolean(this.acquireLease(account));
+  }
+
+  /**
+   * 释放账号槽位租约并唤醒排队等待者（支持按租约令牌幂等释放或按 account 兼容释放）
+   */
+  release(account, leaseToken = null) {
+    if (leaseToken && typeof leaseToken === 'object') {
+      if (leaseToken.released) return;
+      leaseToken.released = true;
+      const uid = leaseToken.uid || account?.account?.uid;
+      if (!uid) return;
+      const set = this._activeLeases.get(uid);
+      if (set) {
+        set.delete(leaseToken);
+        if (set.size === 0) this._activeLeases.delete(uid);
+      }
+      const current = this.inFlight.get(uid) || 0;
+      if (current <= 1) {
+        this.inFlight.delete(uid);
+      } else {
+        this.inFlight.set(uid, current - 1);
+      }
+      this._notifyWaiters();
+      return;
+    }
     if (!account) return;
     const uid = account.account?.uid;
     if (!uid) return;
+    const set = this._activeLeases.get(uid);
+    if (set && set.size > 0) {
+      const first = set.values().next().value;
+      if (first) {
+        first.released = true;
+        set.delete(first);
+      }
+      if (set.size === 0) this._activeLeases.delete(uid);
+    }
     const current = this.inFlight.get(uid) || 0;
     if (current <= 1) {
       this.inFlight.delete(uid);
@@ -602,14 +681,16 @@ export class Scheduler {
   /**
    * 当候选账号仅因并发饱和无法取得槽位时，进入短时 FIFO 等待队列
    */
-  acquireWithQueue(candidatesFn, timeoutMs = 5000) {
+  acquireWithQueue(candidatesFn, timeoutMs = 5000, withLease = false) {
+    const wrap = (acc, lease) => (withLease ? { acc, lease } : acc);
     const candidates = candidatesFn();
     for (const acc of candidates) {
-      if (this.acquire(acc)) {
-        return Promise.resolve(acc);
+      const lease = this.acquireLease(acc);
+      if (lease) {
+        return Promise.resolve(wrap(acc, lease));
       }
     }
-    if (!timeoutMs || timeoutMs <= 0) {
+    if (!timeoutMs || timeoutMs <= 0 || candidates.length === 0) {
       return Promise.resolve(null);
     }
 
@@ -618,13 +699,14 @@ export class Scheduler {
       const tryOnce = () => {
         const latest = candidatesFn();
         for (const acc of latest) {
-          if (this.acquire(acc)) {
-            resolve(acc);
+          const lease = this.acquireLease(acc);
+          if (lease) {
+            resolve(wrap(acc, lease));
             return;
           }
         }
         const remaining = deadline - Date.now();
-        if (remaining <= 0) {
+        if (remaining <= 0 || latest.length === 0) {
           resolve(null);
           return;
         }
@@ -1092,7 +1174,7 @@ export class Scheduler {
       const cb = this.circuitBreakers.get(uid);
       const mb = bareModel ? this.modelBreakers.get(`${uid}::${bareModel}`) : null;
       const cooling = (cb && now < cb.cooldownUntil) || (mb && now < mb.cooldownUntil);
-      const full = (this.inFlight.get(uid) || 0) >= this.getLimitForAccount(acc);
+      const full = this.getInFlight(uid) >= this.getLimitForAccount(acc);
 
       if (!cooling && !full && (!targetRealm || targetRealm === realm)) {
         if (freeRealmsSet && freeRealmsSet.has(realm)) {
@@ -1142,7 +1224,7 @@ export class Scheduler {
       const uid = acc.account.uid;
       const isGlobal = acc.auth?.realm === 'global';
       const realm = isGlobal ? 'global' : 'cn';
-      const inFlight = this.inFlight.get(uid) || 0;
+      const inFlight = this.getInFlight(uid);
       const limit = this.getLimitForAccount(acc);
 
       let penalty = 0;
@@ -1294,6 +1376,23 @@ export class Scheduler {
       strictRealm
     };
     let candidates = this.pickCandidates(targetRealm, pickOpts);
+    if (strictRealm && targetRealm && candidates.length === 0) {
+      const realmLabel = targetRealm === 'global' ? '国际版 (Global)' : '国内版 (CN)';
+      const realmAll = this.store.getAll().filter((a) => (a.auth?.realm === 'global' ? 'global' : 'cn') === targetRealm);
+      if (realmAll.length === 0) {
+        const noRealmErr = new Error(`当前未绑定任何${realmLabel}账号，无法调用 ${rawModel}，请先授权或导入${realmLabel}账号`);
+        noRealmErr.status = 503;
+        throw noRealmErr;
+      }
+      const reasons = realmAll
+        .map((a) => a.manualDisabledReason || a.disabledReason || '已停用')
+        .filter(Boolean)
+        .slice(0, 2)
+        .join('; ');
+      const disErr = new Error(`当前${realmLabel}账号均处于停用状态 (${reasons || 'disabled'})，请在控制台启用/复活或重新授权`);
+      disErr.status = 503;
+      throw disErr;
+    }
     // 若客户端传裸名（如 deepseek-v4.1-flash）且存在免费域（如 global），当免费域尚有非冷却账号时，
     // 优先在免费域内排队等待，避免高并发瞬间溢出打到收费域（cn）白白扣积分。
     let activeTargetRealm = targetRealm;
@@ -1326,14 +1425,14 @@ export class Scheduler {
     let lastError = null;
     const attempted = new Set();
 
-    const tryAccount = async (account) => {
+    const tryAccount = async (account, lease = null) => {
       attempted.add(account.account.uid);
       try {
         const result = await reqFn(account);
 
         if (result && result.ok === false) {
           this.recordFailure(account, result.kind, result.message, bareModel);
-          this.release(account);
+          this.release(account, lease);
           const err = new Error(result.message);
           err.status = result.status;
           err.kind = result.kind;
@@ -1377,16 +1476,16 @@ export class Scheduler {
         return {
           ...result,
           account,
-          release: () => this.release(account)
+          release: () => this.release(account, lease)
         };
       } catch (err) {
         if (err.nonRetryable) {
-          this.release(account);
+          this.release(account, lease);
           throw err;
         }
         const errKind = err.kind || ErrKind.CLIENT;
         this.recordFailure(account, errKind, err.message, bareModel);
-        this.release(account);
+        this.release(account, lease);
         lastError = err;
         if (err.code === 'waf_ip_blocked') throw err;
         console.warn(`[scheduler] 账号 ${account.account.uid} 调用异常 (${errKind})，尝试容灾轮换:`, err.message);
@@ -1396,37 +1495,56 @@ export class Scheduler {
 
     for (const account of candidates) {
       if (this.wafIPGate.active()) break;
-      if (!this.acquire(account)) {
+      const lease = this.acquireLease(account);
+      if (!lease) {
         continue;
       }
-      const res = await tryAccount(account);
+      const res = await tryAccount(account, lease);
       if (res) return res;
     }
 
-    // 若尚未尝试任何账号（说明未冷却账号全部并发占满），尝试进入并发等待队列
-    if (attempted.size === 0 && waitMs > 0) {
-      const queuedAcc = await this.acquireWithQueue(() => {
+    // 若尚未尝试任何账号且确实存在非冷却但并发满载的账号，才进入并发等待队列（无健康号时不空等 60s）
+    const hasNonCoolingBusy = candidates.some((a) => !this.isCoolingDown(a.account.uid, bareModel));
+    if (attempted.size === 0 && waitMs > 0 && hasNonCoolingBusy) {
+      const queued = await this.acquireWithQueue(() => {
         return this.pickCandidates(activeTargetRealm, pickOpts).filter(
           (a) => !this.isCoolingDown(a.account.uid, bareModel)
         );
-      }, waitMs);
+      }, waitMs, true);
 
-      if (queuedAcc) {
-        const res = await tryAccount(queuedAcc);
+      if (queued) {
+        const queuedAcc = queued.acc || queued;
+        const queuedLease = queued.lease || null;
+        const res = await tryAccount(queuedAcc, queuedLease);
         if (res) return res;
       }
     }
 
-    const diag = this.getPoolDiagnostics(bareModel, targetRealm);
+    const diag = this.getPoolDiagnostics(bareModel, strictRealm ? targetRealm : null);
     if (diag.isRateLimited) {
       this.alertManager?.notifyAllCooling(targetRealm || 'all', bareModel || rawModel);
-      const err = lastError || new Error('rate limited: all accounts are cooling down');
+      let sampleReason = '';
+      for (const acc of candidates) {
+        const uid = acc.account.uid;
+        const cb = this.circuitBreakers.get(uid);
+        const mb = bareModel ? this.modelBreakers.get(`${uid}::${bareModel}`) : null;
+        const r = cb?.reason || mb?.reason || '';
+        if (r) {
+          sampleReason = String(r).slice(0, 120);
+          break;
+        }
+      }
+      const realmTag = targetRealm === 'global' ? '国际版 (Global) ' : targetRealm === 'cn' ? '国内版 (CN) ' : '';
+      const waitHint = diag.retryAfterSec > 0 ? `，预计 ${diag.retryAfterSec}s 后恢复` : '';
+      const reasonHint = sampleReason ? ` [最近原因: ${sampleReason}]` : '';
+      const err = lastError || new Error(`${realmTag}账号均处于冷却保护期${waitHint}${reasonHint}`);
       if (!err.status || err.status >= 500) err.status = 429;
       if (diag.retryAfterSec > 0) err.retryAfterSec = diag.retryAfterSec;
       throw err;
     }
 
-    throw lastError || new Error('所有可用账号均并发占满或处于冷却保护期，请稍后重试');
+    const realmTag = targetRealm === 'global' ? '国际版 (Global) ' : targetRealm === 'cn' ? '国内版 (CN) ' : '';
+    throw lastError || new Error(`${realmTag}可用账号均并发占满或处于冷却保护期 (${diag.summary})，请稍后重试`);
   }
 
   /**
@@ -1482,9 +1600,14 @@ export class Scheduler {
   async recoverCreditWithCompensation(account) {
     const uid = account?.account?.uid;
     if (!uid || !account.auth?.accessToken) return { recovered: false, remain: 0 };
-    try { await performCheckin(account); } catch (_) {}
-    try { await claimGift(account); } catch (_) {}
-    try { await claimCompensation(account); } catch (_) {}
+    if (account.auth?.realm === 'global') {
+      try { await claimGlobalTrial(account, this.client); } catch (_) {}
+    } else {
+      const proxyFn = (u, o) => fetchWithAutoProxy(u, o, account, this.client);
+      try { await performCheckin(account, proxyFn); } catch (_) {}
+      try { await claimGift(account, proxyFn); } catch (_) {}
+      try { await claimCompensation(account, proxyFn); } catch (_) {}
+    }
     try {
       const bal = await this.client.fetchBalance(account);
       const soonHrs = Number(this.configStore?.get?.('expiringSoonHours') || 168);

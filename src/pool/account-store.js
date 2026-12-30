@@ -46,6 +46,16 @@ export class AccountStore {
               acc.disabledReason = acc.disabledReason || '';
               acc.manualDisabled = Boolean(acc.manualDisabled);
               acc.manualDisabledReason = acc.manualDisabledReason || '';
+              // 自动平反旧版本因 text.includes('11140') 误伤限流或 trial not activated 而错误自动禁用的健康账号
+              if (
+                acc.disabled &&
+                !acc.manualDisabled &&
+                acc.disabledReason.startsWith('账号异常(11140)') &&
+                !/request illegal|account blocked/i.test(acc.disabledReason)
+              ) {
+                acc.disabled = false;
+                acc.disabledReason = '';
+              }
               this.accounts.set(acc.account.uid, acc);
             }
           }

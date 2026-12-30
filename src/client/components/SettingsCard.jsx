@@ -405,7 +405,9 @@ export function SettingsCard({ t }) {
             clearInterval(oauthTimerRef.current);
             oauthTimerRef.current = null;
             setOauthModal(null);
-            setActionMsg(`🎉 OAuth 登录成功: ${pData.account?.account?.nickname || '新账号'}`);
+            const nick = pData.account?.nickname || pData.account?.account?.nickname || '新账号';
+            const balTip = pData.balance && typeof pData.balance.remain === 'number' ? `（当前积分: ${pData.balance.remain}）` : '';
+            setActionMsg(`🎉 OAuth 登录成功: ${nick}${balTip}`);
             await fetchStatus(true);
             notifyBalanceUpdate();
           } else if (pData.notice) {
@@ -736,10 +738,10 @@ export function SettingsCard({ t }) {
                       <span className="wb2a-badge" style={{ color: '#dc2626', background: '#fef2f2', borderColor: '#fecaca' }}>手动停用</span>
                     )}
                     {!acc.manualDisabled && acc.disabled && (
-                      <span className="wb2a-badge" style={{ color: '#dc2626', background: '#fef2f2', borderColor: '#fecaca' }}>自动禁用</span>
+                      <span className="wb2a-badge" style={{ color: '#dc2626', background: '#fef2f2', borderColor: '#fecaca' }} title={acc.disabledReason || ''}>自动禁用</span>
                     )}
                     {!acc.disabled && !acc.manualDisabled && diag.coolingDown && (
-                      <span className="wb2a-badge wb2a-badge-warn">熔断 {diag.cooldownRemainingSec}s</span>
+                      <span className="wb2a-badge wb2a-badge-warn" title={diag.reason || ''}>熔断 {diag.cooldownRemainingSec}s</span>
                     )}
                     {diag.modelCooldowns?.length > 0 && (
                       <span className="wb2a-badge wb2a-badge-warn">{diag.modelCooldowns.length}模型冷却</span>
@@ -755,6 +757,11 @@ export function SettingsCard({ t }) {
                     {' · '}基:{bal.baseRemain || 0} 赠:{bal.bonusRemain || 0} 购:{bal.purchasedRemain || 0}
                     {' · '}并发: {acc.inFlight || 0}/{diag.limit || 3}
                     {' · '}成功/失败: {diag.stats?.successCount || 0}/{diag.stats?.failCount || 0}
+                    {bal.error && (
+                      <span style={{ color: '#d97706', marginLeft: 6 }} title={bal.error}>
+                        ⚠️ 余额同步异常: {String(bal.error).slice(0, 48)}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>

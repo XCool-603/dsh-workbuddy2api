@@ -1117,7 +1117,7 @@ export function renderConsoleHtml(opts = {}) {
         const poll = await api('/oauth/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ realm, state: res.state }) });
         if (poll.success) {
           clearInterval(oauthPollTimer); oauthPollTimer = null;
-          closeModal('oauthModal'); toast('登录成功: ' + (poll.account?.account?.nickname || '新账号')); loadStatus(true);
+          closeModal('oauthModal'); toast('登录成功: ' + (poll.account?.nickname || poll.account?.account?.nickname || '新账号')); loadStatus(true);
         }
       }, 2000);
     }

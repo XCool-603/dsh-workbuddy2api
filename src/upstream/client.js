@@ -26,6 +26,7 @@ import { isVideoModel, executeVideoChatBridge } from './video.js';
 import { isInvalidImageData, isModelBlockedBody } from './hint.js';
 import { ModelCatalogEnricher } from './model-catalog.js';
 import { detectSystemProxy, proxyFetch } from './proxy-fetch.js';
+import { claimGlobalTrial } from './trial.js';
 
 const CLIENT_VERSION = '5.11.3';
 const CLI_VERSION = '2.176.0';
@@ -295,43 +296,107 @@ export class UpstreamClient {
   }
 
   /**
-   * 错误归类逻辑
+   * 错误归类逻辑（严格对齐 Go 原版 Classify 优先级，严防 requestId 撞号误封 11140 或 429 误归余额耗尽）
    */
   classifyError(status, bodyText) {
     const raw = typeof bodyText === 'string' ? bodyText : JSON.stringify(bodyText || '');
     const text = raw.toLowerCase();
-    if (status === 401 || text.includes('12153') || text.includes('token expired') || text.includes('session dead')) {
-      return ErrKind.SESSION_DEAD;
-    }
-    if (status === 402 || text.includes('credit') || text.includes('balance') || text.includes('余额不足') || text.includes('积分不足')) {
-      return ErrKind.HARD_CREDIT;
-    }
-    if (status === 429 || text.includes('6004') || text.includes('rate limit') || text.includes('frequency')) {
-      return ErrKind.SOFT_RATE;
-    }
-    if (isInvalidImageData(text) || text.includes('image_invalid') || text.includes('invalid image')) {
-      return ErrKind.IMAGE_INVALID;
-    }
-    if (isModelBlockedBody(text) || status === 404) {
+
+    if ((status === 400 || status === 404) && isModelBlockedBody(text)) {
       return ErrKind.MODEL_BLOCKED;
     }
-    if (text.includes('11128') || text.includes('content') || text.includes('sensitive') || text.includes('violation')) {
-      return ErrKind.CONTENT_BLOCKED;
+    if (status === 402) {
+      return ErrKind.HARD_CREDIT;
+    }
+    if (
+      status === 401 ||
+      /"code"\s*:\s*"?12153"?/.test(raw) ||
+      text.includes('12153:') ||
+      text.includes('offline user session not found') ||
+      text.includes('authorization required') ||
+      text.includes('token expired') ||
+      text.includes('token is expired') ||
+      text.includes('session dead')
+    ) {
+      return ErrKind.SESSION_DEAD;
+    }
+    // 11140 同时承载模型级限流 ("The model provider is rate-limiting requests.") 与授权风控 ("request illegal")，
+    // 绝不能用 text.includes('11140') 全文匹配（还会撞中 requestId 导致健康号被永久误封）！
+    if (text.includes('request illegal') || text.includes('account blocked')) {
+      return ErrKind.ACCOUNT_FAULT;
+    }
+    // 14017 试用未激活可通过 /billing/ide/trial 自愈，不作永久封号
+    if (/"code"\s*:\s*"?14017"?/.test(raw) || text.includes('trial not activated') || text.includes('trial version is not yet activated')) {
+      return ErrKind.SOFT_RATE;
+    }
+    // 429 + 业务码 14018 为明确的积分耗尽；其余 429 一律归软限流（避免 "quota exceeded" 文案误触发长冷却）
+    if (status === 429 && /"code"\s*:\s*"?14018"?/.test(raw)) {
+      return ErrKind.HARD_CREDIT;
+    }
+    if (status === 429) {
+      return ErrKind.SOFT_RATE;
+    }
+    if (
+      /"code"\s*:\s*"?14018"?/.test(raw) ||
+      text.includes('insufficient credit') ||
+      text.includes('credits exhausted') ||
+      text.includes('credit exhausted') ||
+      text.includes('out of credit') ||
+      text.includes('no credit') ||
+      text.includes('credit not enough') ||
+      text.includes('not enough credit') ||
+      text.includes('payment required') ||
+      text.includes('余额不足') ||
+      text.includes('积分不足') ||
+      text.includes('额度不足') ||
+      text.includes('积分用完') ||
+      text.includes('没有积分')
+    ) {
+      return ErrKind.HARD_CREDIT;
+    }
+    if (
+      /"code"\s*:\s*"?6004"?/.test(raw) ||
+      text.includes('rate limit') ||
+      text.includes('rate-limiting') ||
+      text.includes('rate-limited') ||
+      text.includes('too many requests') ||
+      text.includes('usage limit') ||
+      text.includes('frequency') ||
+      text.includes('请求过于频繁') ||
+      text.includes('限流')
+    ) {
+      return ErrKind.SOFT_RATE;
+    }
+    if ((status === 400 || status === 404 || status === 413) && (/"code"\s*:\s*"?11115"?/.test(raw) || text.includes('prompt is too long'))) {
+      return ErrKind.PROMPT_TOO_LONG;
+    }
+    if (status === 404) {
+      return ErrKind.NOT_FOUND;
+    }
+    if (status >= 500) {
+      return ErrKind.SERVER;
     }
     if (status === 403) {
       return ErrKind.WAF_BLOCK;
     }
-    if (text.includes('11140') || text.includes('account blocked') || text.includes('trial not activated')) {
-      return ErrKind.ACCOUNT_FAULT;
+    if (isInvalidImageData(text) || text.includes('image_invalid') || text.includes('invalid image')) {
+      return ErrKind.IMAGE_INVALID;
     }
-    if (text.includes('11115') || text.includes('prompt is too long')) {
-      return ErrKind.PROMPT_TOO_LONG;
+    if (
+      /"code"\s*:\s*"?11128"?/.test(raw) ||
+      text.includes('blocked by security policy') ||
+      text.includes('unapproved channel') ||
+      text.includes('illegal api invocation') ||
+      text.includes('conversation id missing') ||
+      text.includes('channel verification') ||
+      text.includes('not sent from an official client') ||
+      text.includes('sensitive') ||
+      text.includes('violation')
+    ) {
+      return ErrKind.CONTENT_BLOCKED;
     }
-    if (text.includes('11101') || text.includes('unmarshal') || text.includes('bad param')) {
+    if (/"code"\s*:\s*"?11101"?/.test(raw) || text.includes('unmarshal') || text.includes('bad param')) {
       return ErrKind.BAD_PARAMS;
-    }
-    if (status >= 500) {
-      return ErrKind.SERVER;
     }
     return ErrKind.CLIENT;
   }
@@ -405,9 +470,9 @@ export class UpstreamClient {
   }
 
   /**
-   * 拉取账号余额与套餐信息
+   * 拉取账号余额与套餐信息（支持精确小数 *Precise 字段解析 + 国际版新号 0 积分自动激活 Trial 试用包）
    */
-  async fetchBalance(account) {
+  async fetchBalance(account, _retryingTrial = false) {
     const isGlobal = account.auth?.realm === 'global';
     const base = this.getBillingBase(account);
     const primaryPath = isGlobal ? BILLING_METER_PATH_GLOBAL : BILLING_METER_PATH_CN;
@@ -480,22 +545,38 @@ export class UpstreamClient {
     const cfgSoonHours = Number(this.configStore?.get?.('expiringSoonHours') || 168);
     const soonWindowMs = (cfgSoonHours > 0 ? cfgSoonHours : 168) * 3600 * 1000;
 
+    const parsePrecise = (preciseStr, fallbackNum) => {
+      if (preciseStr !== undefined && preciseStr !== null && String(preciseStr).trim() !== '') {
+        const v = Number(String(preciseStr).trim());
+        if (Number.isFinite(v)) return v;
+      }
+      const fb = Number(fallbackNum ?? 0);
+      return Number.isFinite(fb) ? fb : 0;
+    };
+
     // 1. 优先解析官方腾讯云底层计量账单结构 (Response.Data.Accounts)
     const accounts = raw.Response?.Data?.Accounts || data.Response?.Data?.Accounts || [];
     if (Array.isArray(accounts) && accounts.length > 0) {
       for (const a of accounts) {
         packCount++;
+        const cycSize = parsePrecise(a.CycleCapacitySizePrecise, a.CycleCapacitySize);
+        const cycRemain = parsePrecise(a.CycleCapacityRemainPrecise, a.CycleCapacityRemain);
+        const cycUsed = parsePrecise(a.CycleCapacityUsedPrecise, a.CycleCapacityUsed);
+        const capSize = parsePrecise(a.CapacitySizePrecise, a.CapacitySize);
+        const capRemain = parsePrecise(a.CapacityRemainPrecise, a.CapacityRemain);
+        const capUsed = parsePrecise(a.CapacityUsedPrecise, a.CapacityUsed);
+
         let pRemain = 0;
         let pSize = 0;
         let pUsed = 0;
-        if (a.CycleCapacitySize > 0) {
-          pRemain = Math.max(0, Math.min(a.CycleCapacitySize, a.CycleCapacityRemain ?? 0));
-          pSize = a.CycleCapacitySize;
-          pUsed = a.CycleCapacityUsed ?? Math.max(0, pSize - pRemain);
+        if (cycSize > 0 || cycRemain > 0 || cycUsed > 0) {
+          pSize = cycSize > 0 ? cycSize : cycRemain + cycUsed;
+          pRemain = Math.max(0, pSize > 0 ? Math.min(pSize, cycRemain) : cycRemain);
+          pUsed = cycUsed > 0 ? cycUsed : Math.max(0, pSize - pRemain);
         } else {
-          pRemain = Math.max(0, a.CapacityRemain ?? 0);
-          pSize = a.CapacitySize ?? pRemain;
-          pUsed = a.CapacityUsed ?? Math.max(0, pSize - pRemain);
+          pRemain = Math.max(0, capRemain);
+          pSize = capSize > 0 ? capSize : pRemain + capUsed;
+          pUsed = capUsed > 0 ? capUsed : Math.max(0, pSize - pRemain);
         }
 
         const expireStr = a.CycleEndTime || a.ExpiredTime || '';
@@ -582,8 +663,20 @@ export class UpstreamClient {
         }
       }
     } else {
-      remain = raw.totalRemain ?? raw.remain ?? raw.points ?? 0;
+      const totalDosage = Number(raw.Response?.Data?.TotalDosage ?? data.Response?.Data?.TotalDosage ?? 0);
+      remain = raw.totalRemain ?? raw.remain ?? raw.points ?? (totalDosage > 0 ? totalDosage : 0);
       total = remain;
+    }
+
+    // 国际版新绑账号若尚未激活 Trial 试用包（表现为 remain <= 0 且无有效资源包），自动触发一次 /billing/ide/trial 激活并重新拉取真实余额
+    if (isGlobal && !_retryingTrial && remain <= 0 && activePackCount === 0 && !account._trialAutoChecked) {
+      account._trialAutoChecked = true;
+      try {
+        const trialRes = await claimGlobalTrial(account, this);
+        if (trialRes?.claimed) {
+          return await this.fetchBalance(account, true);
+        }
+      } catch (_) {}
     }
 
     packages.sort((a, b) => {
@@ -788,6 +881,35 @@ export class UpstreamClient {
 
     if (!res.ok) {
       let errText = await res.text().catch(() => '');
+
+      // 国际版账号若遇 14017 (trial not activated)，自动激活一次 Trial 试用包并原地自愈重试
+      if (
+        realm === 'global' &&
+        (/"code"\s*:\s*"?14017"?/.test(errText) || /trial (version is )?not (yet )?activated/i.test(errText))
+      ) {
+        try {
+          const trialRes = await claimGlobalTrial(account, this);
+          if (trialRes?.ok) {
+            const retryTrialRes = await this._fetchForAccount(account, url, {
+              method: 'POST',
+              headers: this.buildHeaders(account, true, chatMeta),
+              body: postBody,
+              signal
+            });
+            if (retryTrialRes.ok) {
+              return {
+                ok: true,
+                status: retryTrialRes.status,
+                response: retryTrialRes,
+                bodyStream: retryTrialRes.body
+              };
+            }
+            res = retryTrialRes;
+            errText = await retryTrialRes.text().catch(() => errText);
+          }
+        } catch (_) {}
+      }
+
       let kind = this.classifyError(res.status, errText);
 
       // 若遇到内容策略 / 11128 拦截，自动使用中性精简 System Prompt 进行降级自愈重试一次

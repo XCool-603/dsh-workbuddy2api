@@ -4,6 +4,10 @@
 
 import { CN_CHAT_BASE, CN_BILLING_BASE, GLOBAL_BASE } from '../constants.js';
 import { parseJWTClaims } from '../pool/account-store.js';
+import { fetchWithAutoProxy } from './proxy-fetch.js';
+import { claimGlobalTrial } from './trial.js';
+import { performCheckin } from './checkin.js';
+import { claimGift, claimCompensation } from './growth.js';
 
 const oauthSessions = new Map(); // state -> { realm, createdAt }
 
@@ -32,16 +36,22 @@ function buildOAuthHeaders(origin, accessToken = '') {
 /**
  * 发起 OAuth 登录流程，获取 state 与授权跳转 URL
  */
-export async function startOAuthFlow(realm = 'cn') {
+export async function startOAuthFlow(realm = 'cn', client = null) {
   const targetRealm = realm === 'global' ? 'global' : 'cn';
   const { base, origin } = getOAuthEndpoints(targetRealm);
+  const pseudoAcc = { auth: { realm: targetRealm } };
 
-  const res = await fetch(`${base}/v2/plugin/auth/state?platform=CLI`, {
-    method: 'POST',
-    headers: buildOAuthHeaders(origin),
-    body: JSON.stringify({}),
-    signal: AbortSignal.timeout(15000)
-  });
+  const res = await fetchWithAutoProxy(
+    `${base}/v2/plugin/auth/state?platform=CLI`,
+    {
+      method: 'POST',
+      headers: buildOAuthHeaders(origin),
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(15000)
+    },
+    pseudoAcc,
+    client
+  );
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.code !== 0) {
@@ -65,20 +75,26 @@ export async function startOAuthFlow(realm = 'cn') {
 }
 
 /**
- * 轮询 OAuth 授权结果，成功后自动抓取账号详情并入池
+ * 轮询 OAuth 授权结果，成功后自动抓取账号详情、激活新号初始积分并入池
  */
-export async function pollOAuthFlow(realm, state, store) {
+export async function pollOAuthFlow(realm, state, store, client = null) {
   const sess = oauthSessions.get(state);
   const targetRealm = sess?.realm || (realm === 'global' ? 'global' : 'cn');
   const { base, origin } = getOAuthEndpoints(targetRealm);
+  const pseudoAcc = { auth: { realm: targetRealm } };
 
   let res;
   try {
-    res = await fetch(`${base}/v2/plugin/auth/token?state=${encodeURIComponent(state)}`, {
-      method: 'GET',
-      headers: buildOAuthHeaders(origin),
-      signal: AbortSignal.timeout(10000)
-    });
+    res = await fetchWithAutoProxy(
+      `${base}/v2/plugin/auth/token?state=${encodeURIComponent(state)}`,
+      {
+        method: 'GET',
+        headers: buildOAuthHeaders(origin),
+        signal: AbortSignal.timeout(12000)
+      },
+      pseudoAcc,
+      client
+    );
   } catch (err) {
     return { success: false, waiting: true, notice: `等待授权响应 (${err.message})` };
   }
@@ -94,11 +110,16 @@ export async function pollOAuthFlow(realm, state, store) {
   // 获取详细账户档案
   let acct = {};
   try {
-    const acctRes = await fetch(`${base}/v2/plugin/login/account?state=${encodeURIComponent(state)}`, {
-      method: 'GET',
-      headers: buildOAuthHeaders(origin, tok.accessToken),
-      signal: AbortSignal.timeout(10000)
-    });
+    const acctRes = await fetchWithAutoProxy(
+      `${base}/v2/plugin/login/account?state=${encodeURIComponent(state)}`,
+      {
+        method: 'GET',
+        headers: buildOAuthHeaders(origin, tok.accessToken),
+        signal: AbortSignal.timeout(12000)
+      },
+      pseudoAcc,
+      client
+    );
     const acctJson = await acctRes.json().catch(() => ({}));
     if (acctJson.code === 0 && acctJson.data) {
       acct = acctJson.data;
@@ -124,9 +145,14 @@ export async function pollOAuthFlow(realm, state, store) {
   const enterpriseId = String(acct.enterpriseId || '').trim();
   const provider = String(acct.provider || acct.idp || acct.loginType || acct.type || claims.provider || '').trim();
 
-  const expiresIn = Number(tok.expiresIn) > 0 && Number(tok.expiresIn) < 86400 * 30
-    ? Number(tok.expiresIn)
-    : 7200;
+  let expiresAt = 0;
+  if (Number(claims.exp) > 0) {
+    expiresAt = Number(claims.exp) * 1000;
+  } else if (Number(tok.expiresIn) > 0 && Number(tok.expiresIn) < 86400 * 3650) {
+    expiresAt = Date.now() + Number(tok.expiresIn) * 1000;
+  } else {
+    expiresAt = Date.now() + 7200 * 1000;
+  }
 
   const accountObj = {
     account: { uid, nickname, enterpriseId, provider },
@@ -134,13 +160,34 @@ export async function pollOAuthFlow(realm, state, store) {
       realm: targetRealm,
       accessToken: tok.accessToken,
       refreshToken: tok.refreshToken || '',
-      expiresAt: Date.now() + expiresIn * 1000,
+      expiresAt,
       domain
     },
     disabled: false,
     disabledReason: '',
     source: 'oauth-browser'
   };
+
+  // 自动激活新绑账号的初始额度（国际版必须调 /billing/ide/trial 才会下发初始试用积分；国内版自动首签与领新手礼包）
+  let trialResult = null;
+  if (targetRealm === 'global') {
+    try {
+      trialResult = await claimGlobalTrial(accountObj, client);
+      accountObj._trialAutoChecked = true;
+    } catch (_) {}
+  } else {
+    try { await performCheckin(accountObj); } catch (_) {}
+    try { await claimGift(accountObj, (u, o) => fetchWithAutoProxy(u, o, accountObj, client)); } catch (_) {}
+    try { await claimCompensation(accountObj, (u, o) => fetchWithAutoProxy(u, o, accountObj, client)); } catch (_) {}
+  }
+
+  let balance = null;
+  if (client && typeof client.fetchBalance === 'function') {
+    try {
+      balance = await client.fetchBalance(accountObj);
+      accountObj.balance = balance;
+    } catch (_) {}
+  }
 
   store.upsert(accountObj);
   store.setActive(uid);
@@ -154,6 +201,8 @@ export async function pollOAuthFlow(realm, state, store) {
       nickname,
       realm: targetRealm,
       provider
-    }
+    },
+    balance,
+    trialClaimed: Boolean(trialResult?.claimed)
   };
 }

@@ -319,9 +319,31 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
               execution = await scheduler.executeWithFailover(
                 actualModel,
                 async (account) => {
-                  return await client.chatStream(account, reqBody, options.signal, {
-                    conversationId: sessionKey || undefined
-                  });
+                  const streamCtrl = new AbortController();
+                  const onParentAbort = () => streamCtrl.abort();
+                  if (options.signal) {
+                    if (options.signal.aborted) streamCtrl.abort();
+                    else options.signal.addEventListener('abort', onParentAbort, { once: true });
+                  }
+                  const hdrTimer = setTimeout(() => streamCtrl.abort(new Error('Upstream header timed out')), 45000);
+                  if (hdrTimer.unref) hdrTimer.unref();
+                  try {
+                    const out = await client.chatStream(account, reqBody, streamCtrl.signal, {
+                      conversationId: sessionKey || undefined
+                    });
+                    return {
+                      ...out,
+                      abortController: streamCtrl,
+                      _cleanupParentAbort: () => {
+                        if (options.signal) options.signal.removeEventListener('abort', onParentAbort);
+                      }
+                    };
+                  } catch (e) {
+                    if (options.signal) options.signal.removeEventListener('abort', onParentAbort);
+                    throw e;
+                  } finally {
+                    clearTimeout(hdrTimer);
+                  }
                 },
                 {
                   sessionKey,
@@ -385,10 +407,22 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
         const reader = execution.bodyStream.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let idleTimer = null;
+        const armReadIdle = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            execution.abortController?.abort?.(new Error('SSE stream idle timeout'));
+            reader.cancel().catch(() => {});
+          }, 90000);
+          if (idleTimer.unref) idleTimer.unref();
+        };
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        try {
+          armReadIdle();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            armReadIdle();
 
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split(/\r?\n/);
@@ -486,6 +520,9 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
               }
             }
           }
+          }
+        } finally {
+          if (idleTimer) clearTimeout(idleTimer);
         }
 
         yield* closeReasoning();
@@ -565,6 +602,7 @@ export function createWorkBuddyAdapter(loopback, enabledModelsFn, runtimeDeps = 
           };
         }
       } finally {
+        execution?._cleanupParentAbort?.();
         execution?.release?.();
       }
     }

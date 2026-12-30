@@ -1462,10 +1462,19 @@ export class LoopbackGateway {
               actualModel,
               async (account) => {
                 const ctrl = new AbortController();
-                return {
-                  ...(await this.client.chatStream(account, workingBody, ctrl.signal, meta)),
-                  abortController: ctrl
-                };
+                const headerMs = Number(runtimeCfg.headerTimeoutMs || 45000);
+                const hdrTimer = headerMs > 0
+                  ? setTimeout(() => ctrl.abort(new Error(`Upstream header timed out after ${headerMs}ms`)), headerMs)
+                  : null;
+                if (hdrTimer?.unref) hdrTimer.unref();
+                try {
+                  return {
+                    ...(await this.client.chatStream(account, workingBody, ctrl.signal, meta)),
+                    abortController: ctrl
+                  };
+                } finally {
+                  if (hdrTimer) clearTimeout(hdrTimer);
+                }
               },
               {
                 sessionKey,

@@ -13,6 +13,8 @@ import { execFileSync } from 'node:child_process';
 const NATIVE_FETCH = globalThis.fetch;
 let cachedWinProxy = { value: '', checkedAt: 0 };
 const WIN_PROXY_TTL_MS = 60 * 1000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
+const DEFAULT_HEADER_TIMEOUT_MS = 45000;
 
 function normalizeDetectedProxy(raw) {
   let s = String(raw || '').trim();
@@ -68,7 +70,7 @@ export function detectSystemProxy() {
   }
 }
 
-function openHttpConnectTunnel(proxyUrlObj, targetHost, targetPort, signal) {
+function openHttpConnectTunnel(proxyUrlObj, targetHost, targetPort, signal, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const isHttpsProxy = proxyUrlObj.protocol === 'https:';
     const proxyPort = Number(proxyUrlObj.port) || (isHttpsProxy ? 443 : 8080);
@@ -90,32 +92,62 @@ function openHttpConnectTunnel(proxyUrlObj, targetHost, targetPort, signal) {
       path: `${targetHost}:${targetPort}`,
       headers
     });
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          connectReq.destroy(new Error(`Proxy CONNECT timed out after ${timeoutMs}ms`));
+          reject(new Error(`Proxy CONNECT timed out after ${timeoutMs}ms`));
+        }, timeoutMs)
+      : null;
+    if (timer?.unref) timer.unref();
+
+    const finish = (fn) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
     const onAbort = () => {
       connectReq.destroy(new Error('The operation was aborted'));
+      finish(() => reject(new Error('The operation was aborted')));
     };
     if (signal) {
-      if (signal.aborted) return reject(new Error('The operation was aborted'));
+      if (signal.aborted) {
+        if (timer) clearTimeout(timer);
+        return reject(new Error('The operation was aborted'));
+      }
       signal.addEventListener('abort', onAbort, { once: true });
     }
     connectReq.once('connect', (res, socket) => {
-      if (signal) signal.removeEventListener('abort', onAbort);
       if (res.statusCode !== 200) {
         socket.destroy();
-        reject(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`));
+        finish(() => reject(new Error(`Proxy CONNECT failed with HTTP ${res.statusCode}`)));
         return;
       }
-      resolve(socket);
+      finish(() => resolve(socket));
     });
     connectReq.once('error', (err) => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      reject(err);
+      finish(() => reject(err));
     });
     connectReq.end();
   });
 }
 
-function readExactBytes(socket, n) {
+function readExactBytes(socket, n, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          cleanup();
+          socket.destroy();
+          reject(new Error(`SOCKS5 handshake timed out after ${timeoutMs}ms`));
+        }, timeoutMs)
+      : null;
+    if (timer?.unref) timer.unref();
+
     const tryRead = () => {
       const chunk = socket.read(n);
       if (chunk !== null) {
@@ -126,6 +158,7 @@ function readExactBytes(socket, n) {
     const onErr = (e) => { cleanup(); reject(e); };
     const onClose = () => { cleanup(); reject(new Error('SOCKS5 socket closed unexpectedly')); };
     const cleanup = () => {
+      if (timer) clearTimeout(timer);
       socket.off('readable', tryRead);
       socket.off('error', onErr);
       socket.off('end', onClose);
@@ -139,20 +172,48 @@ function readExactBytes(socket, n) {
   });
 }
 
-async function openSocks5Tunnel(proxyUrlObj, targetHost, targetPort, signal) {
+async function openSocks5Tunnel(proxyUrlObj, targetHost, targetPort, signal, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
   const proxyPort = Number(proxyUrlObj.port) || 1080;
   const socket = await new Promise((resolve, reject) => {
     const s = net.connect(proxyPort, proxyUrlObj.hostname);
-    const onAbort = () => s.destroy(new Error('The operation was aborted'));
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          s.destroy();
+          reject(new Error(`SOCKS5 proxy connect timed out after ${timeoutMs}ms`));
+        }, timeoutMs)
+      : null;
+    if (timer?.unref) timer.unref();
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      s.destroy(new Error('The operation was aborted'));
+      reject(new Error('The operation was aborted'));
+    };
     if (signal) {
-      if (signal.aborted) { s.destroy(); return reject(new Error('The operation was aborted')); }
+      if (signal.aborted) {
+        if (timer) clearTimeout(timer);
+        s.destroy();
+        return reject(new Error('The operation was aborted'));
+      }
       signal.addEventListener('abort', onAbort, { once: true });
     }
     s.once('connect', () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
       resolve(s);
     });
     s.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
       reject(err);
     });
@@ -161,13 +222,13 @@ async function openSocks5Tunnel(proxyUrlObj, targetHost, targetPort, signal) {
   try {
     const hasAuth = Boolean(proxyUrlObj.username || proxyUrlObj.password);
     socket.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
-    const greet = await readExactBytes(socket, 2);
+    const greet = await readExactBytes(socket, 2, timeoutMs);
     if (greet[0] !== 0x05) throw new Error('Invalid SOCKS5 version');
     if (greet[1] === 0x02) {
       const u = Buffer.from(decodeURIComponent(proxyUrlObj.username || ''), 'utf8');
       const p = Buffer.from(decodeURIComponent(proxyUrlObj.password || ''), 'utf8');
       socket.write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([p.length]), p]));
-      const authRes = await readExactBytes(socket, 2);
+      const authRes = await readExactBytes(socket, 2, timeoutMs);
       if (authRes[1] !== 0x00) throw new Error('SOCKS5 authentication failed');
     } else if (greet[1] !== 0x00) {
       throw new Error(`SOCKS5 unsupported auth method: ${greet[1]}`);
@@ -178,15 +239,15 @@ async function openSocks5Tunnel(proxyUrlObj, targetHost, targetPort, signal) {
     portBuf.writeUInt16BE(targetPort, 0);
     socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
 
-    const head = await readExactBytes(socket, 4);
+    const head = await readExactBytes(socket, 4, timeoutMs);
     if (head[1] !== 0x00) throw new Error(`SOCKS5 connect error code ${head[1]}`);
     if (head[3] === 0x01) {
-      await readExactBytes(socket, 4 + 2);
+      await readExactBytes(socket, 4 + 2, timeoutMs);
     } else if (head[3] === 0x04) {
-      await readExactBytes(socket, 16 + 2);
+      await readExactBytes(socket, 16 + 2, timeoutMs);
     } else if (head[3] === 0x03) {
-      const lenBuf = await readExactBytes(socket, 1);
-      await readExactBytes(socket, lenBuf[0] + 2);
+      const lenBuf = await readExactBytes(socket, 1, timeoutMs);
+      await readExactBytes(socket, lenBuf[0] + 2, timeoutMs);
     }
     return socket;
   } catch (err) {
@@ -202,26 +263,48 @@ export async function proxyFetch(targetUrl, init = {}, proxyRaw = '') {
   const proxyStr = normalizeDetectedProxy(proxyRaw);
   if (!proxyStr) return fetch(targetUrl, init);
 
+  const connectTimeoutMs = Number(init.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS);
+  const headerTimeoutMs = Number(init.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS);
+
   const proxyUrlObj = new URL(proxyStr);
   const targetObj = new URL(String(targetUrl));
   const isTargetHttps = targetObj.protocol === 'https:';
   const targetPort = Number(targetObj.port) || (isTargetHttps ? 443 : 80);
   const isSocks = proxyUrlObj.protocol === 'socks5:' || proxyUrlObj.protocol === 'socks5h:';
 
-  // HTTP 目标 + HTTP 代理可直接走标准转发请求；其余统一建隧道
   let rawSocket = isSocks
-    ? await openSocks5Tunnel(proxyUrlObj, targetObj.hostname, targetPort, init.signal)
-    : await openHttpConnectTunnel(proxyUrlObj, targetObj.hostname, targetPort, init.signal);
+    ? await openSocks5Tunnel(proxyUrlObj, targetObj.hostname, targetPort, init.signal, connectTimeoutMs)
+    : await openHttpConnectTunnel(proxyUrlObj, targetObj.hostname, targetPort, init.signal, connectTimeoutMs);
 
   let transportSocket = rawSocket;
   if (isTargetHttps) {
     transportSocket = await new Promise((resolve, reject) => {
+      let settled = false;
       const tlsSock = tls.connect({
         socket: rawSocket,
         servername: targetObj.hostname
       });
-      tlsSock.once('secureConnect', () => resolve(tlsSock));
+      const timer = connectTimeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            tlsSock.destroy();
+            rawSocket.destroy();
+            reject(new Error(`TLS handshake via proxy timed out after ${connectTimeoutMs}ms`));
+          }, connectTimeoutMs)
+        : null;
+      if (timer?.unref) timer.unref();
+
+      tlsSock.once('secureConnect', () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(tlsSock);
+      });
       tlsSock.once('error', (err) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
         rawSocket.destroy();
         reject(err);
       });
@@ -251,6 +334,25 @@ export async function proxyFetch(targetUrl, init = {}, proxyRaw = '') {
     const agent = new reqMod.Agent({ keepAlive: false });
     agent.createConnection = () => transportSocket;
 
+    let activeRes = null;
+    let headersReceived = false;
+    const headerTimer = headerTimeoutMs > 0
+      ? setTimeout(() => {
+          if (headersReceived) return;
+          if (init.signal) init.signal.removeEventListener('abort', onAbort);
+          const err = new Error(`Upstream response header timed out after ${headerTimeoutMs}ms`);
+          req.destroy(err);
+          transportSocket.destroy();
+          reject(err);
+        }, headerTimeoutMs)
+      : null;
+    if (headerTimer?.unref) headerTimer.unref();
+
+    const cleanupSignal = () => {
+      if (headerTimer) clearTimeout(headerTimer);
+      if (init.signal) init.signal.removeEventListener('abort', onAbort);
+    };
+
     const req = reqMod.request(
       {
         protocol: targetObj.protocol,
@@ -262,7 +364,13 @@ export async function proxyFetch(targetUrl, init = {}, proxyRaw = '') {
         agent
       },
       (res) => {
-        if (init.signal) init.signal.removeEventListener('abort', onAbort);
+        headersReceived = true;
+        if (headerTimer) clearTimeout(headerTimer);
+        activeRes = res;
+        // 保持 abort 监听器在流读取期间一直有效，直到流真正结束才卸载，防止流卡死时槽位永久泄漏
+        res.once('end', cleanupSignal);
+        res.once('close', cleanupSignal);
+
         const webHeaders = new Headers();
         for (const [k, v] of Object.entries(res.headers)) {
           if (Array.isArray(v)) v.forEach((item) => webHeaders.append(k, item));
@@ -281,13 +389,15 @@ export async function proxyFetch(targetUrl, init = {}, proxyRaw = '') {
           return cachedBufPromise;
         };
         const status = res.statusCode || 502;
+        let webBody = null;
         resolve({
           ok: status >= 200 && status < 300,
           status,
           statusText: res.statusMessage || '',
           headers: webHeaders,
           get body() {
-            return Readable.toWeb(res);
+            if (!webBody) webBody = Readable.toWeb(res);
+            return webBody;
           },
           async text() {
             return (await readAll()).toString('utf8');
@@ -299,23 +409,56 @@ export async function proxyFetch(targetUrl, init = {}, proxyRaw = '') {
       }
     );
 
-    const onAbort = () => {
-      req.destroy(new Error('The operation was aborted'));
-      transportSocket.destroy();
-    };
+    function onAbort() {
+      const abortErr = new Error('The operation was aborted');
+      if (headerTimer) clearTimeout(headerTimer);
+      if (activeRes) {
+        activeRes.destroy(abortErr);
+      }
+      req.destroy(abortErr);
+      transportSocket.destroy(abortErr);
+      if (!headersReceived) {
+        reject(abortErr);
+      }
+    }
+
     if (init.signal) {
       if (init.signal.aborted) {
         onAbort();
-        return reject(new Error('The operation was aborted'));
+        return;
       }
       init.signal.addEventListener('abort', onAbort, { once: true });
     }
     req.once('error', (err) => {
-      if (init.signal) init.signal.removeEventListener('abort', onAbort);
+      cleanupSignal();
       transportSocket.destroy();
-      reject(err);
+      if (!headersReceived) {
+        reject(err);
+      }
     });
     if (bodyBuf) req.write(bodyBuf);
     req.end();
   });
+}
+
+/**
+ * 智能代理感知 Fetch：优先复用 client._fetchForAccount；否则对国际版域名 (workbuddy.ai) 自动启用代理，国内版直连。
+ */
+export async function fetchWithAutoProxy(targetUrl, init = {}, accountOrProxy = null, client = null) {
+  if (client && typeof client._fetchForAccount === 'function' && accountOrProxy && typeof accountOrProxy === 'object') {
+    return client._fetchForAccount(accountOrProxy, targetUrl, init);
+  }
+  let proxyStr = '';
+  if (typeof accountOrProxy === 'string') {
+    proxyStr = accountOrProxy.trim();
+  } else if (accountOrProxy && typeof accountOrProxy === 'object') {
+    proxyStr = String(accountOrProxy.proxy || accountOrProxy.auth?.proxy || '').trim();
+    if (!proxyStr && accountOrProxy.auth?.realm === 'global') {
+      proxyStr = detectSystemProxy();
+    }
+  } else if (/workbuddy\.ai/i.test(String(targetUrl || ''))) {
+    proxyStr = detectSystemProxy();
+  }
+  if (!proxyStr) return fetch(targetUrl, init);
+  return proxyFetch(targetUrl, init, proxyStr);
 }

@@ -6,6 +6,7 @@
 
 import zlib from 'node:zlib';
 import { parseJWTClaims } from './account-store.js';
+import { performCheckin } from '../upstream/checkin.js';
 
 // CRC32 查表实现（用于纯 Node ZIP 打包）
 const CRC_TABLE = (() => {
@@ -381,14 +382,30 @@ async function verifyOneCandidate(cand, store, client) {
         verified = true;
       } catch (_) {}
     }
-    if (!verified) {
-      await client.fetchBalance(cand);
+    let bal = null;
+    try {
+      bal = await client.fetchBalance(cand);
+      if (cand.auth.realm === 'cn' && (!bal || bal.remain <= 0)) {
+        await performCheckin(cand).catch(() => {});
+        bal = await client.fetchBalance(cand).catch(() => bal);
+      }
+    } catch (balErr) {
+      if (!verified) throw balErr;
+    }
+    if (bal) {
+      cand.balance = bal;
     }
     store.upsert(cand);
     return {
       existed,
       ok: true,
-      entry: { uid: cand.account.uid, nickname: cand.account.nickname, realm: cand.auth.realm, ok: true }
+      entry: {
+        uid: cand.account.uid,
+        nickname: cand.account.nickname,
+        realm: cand.auth.realm,
+        remain: bal ? bal.remain : undefined,
+        ok: true
+      }
     };
   } catch (err) {
     return {

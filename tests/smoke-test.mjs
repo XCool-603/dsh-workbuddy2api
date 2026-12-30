@@ -1796,4 +1796,120 @@ const olderCheckRes = await fetchLatestReleaseInfo({
 assert.strictEqual(olderCheckRes.hasUpdate, false, '本地版本高于远端时不得误报有新版本');
 console.log('   ✓ GitHub 版本检测多镜像 + Atom 回退与 Semver 比较测试全部通过');
 
-console.log('\n🎉 所有 33 项自动化全功能验证测试全部通过！');
+// 34. 测试新绑国际版 0 积分自动激活 Trial、精确小数余额、11140 误封防护与幂等槽位租约防死锁
+console.log('34. 测试新绑国际版 0 积分自动激活 Trial、精确小数余额、11140 防误封与幂等租约...');
+const tmpHome14 = fs.mkdtempSync(path.join(os.tmpdir(), 'wb2a-trial-lease-'));
+try {
+  const testCli14 = new UpstreamClient({ dshHome: tmpHome14 });
+  // (a) classifyError 严防 requestId 撞号 "11140" 或 11140 限流误封账号
+  assert.strictEqual(
+    testCli14.classifyError(400, '{"code":11140,"msg":"The model provider is rate-limiting requests.","requestId":"abc11140def"}'),
+    ErrKind.SOFT_RATE,
+    '11140 限流必须归类为 SOFT_RATE 而非永久封号 ACCOUNT_FAULT'
+  );
+  assert.strictEqual(
+    testCli14.classifyError(400, '{"code":10000,"msg":"temporary bad gateway","requestId":"req-11140-xyz"}'),
+    ErrKind.CLIENT,
+    'requestId 中偶然包含 11140 数字绝不能误判为 ACCOUNT_FAULT'
+  );
+  assert.strictEqual(
+    testCli14.classifyError(403, '{"code":11140,"msg":"request illegal"}'),
+    ErrKind.ACCOUNT_FAULT,
+    '真正的 request illegal 仍须归类为 ACCOUNT_FAULT'
+  );
+  assert.strictEqual(
+    testCli14.classifyError(429, '{"code":14017,"msg":"The trial version is not yet activated"}'),
+    ErrKind.SOFT_RATE,
+    '14017 trial not activated 应归类为可自愈 SOFT_RATE 而非永久禁用'
+  );
+
+  // (b) fetchBalance 对 0 积分国际版新号自动激活 /billing/ide/trial 并解析 *Precise 小数积分
+  let trialActivated14 = false;
+  testCli14._fetchForAccount = async (_acc, url) => {
+    const u = String(url);
+    if (u.includes('/billing/ide/trial')) {
+      trialActivated14 = true;
+      return { ok: true, status: 200, async json() { return { code: 0, data: { credit: 100 } }; } };
+    }
+    if (!trialActivated14) {
+      return { ok: true, status: 200, async json() { return { code: 0, data: { Response: { Data: { Accounts: [] } } } }; } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          code: 0,
+          data: {
+            Response: {
+              Data: {
+                Accounts: [
+                  {
+                    PackageName: 'Free Plan Subscription',
+                    Status: 0,
+                    CycleCapacitySize: 100,
+                    CycleCapacityRemain: 0,
+                    CycleCapacitySizePrecise: '100',
+                    CycleCapacityRemainPrecise: '0.85',
+                    CycleCapacityUsedPrecise: '99.15',
+                    CycleEndTime: '2027-01-31 23:59:59'
+                  }
+                ]
+              }
+            }
+          }
+        };
+      }
+    };
+  };
+  const newGlobalAcc = { account: { uid: 'u-gl-new-0', nickname: 'newgl' }, auth: { realm: 'global', accessToken: 'tok-new' } };
+  const autoBal = await testCli14.fetchBalance(newGlobalAcc);
+  assert.strictEqual(trialActivated14, true, '0 积分国际版新号查余额时应自动触发 /billing/ide/trial 激活');
+  assert.strictEqual(autoBal.remain, 0.85, '必须精确解析 CycleCapacityRemainPrecise 小数余额 (0.85) 而非截断为 0');
+
+  // (c) 历史误封账号自动平反 + 幂等租约释放 + 无对应域账号快速明确报错
+  fs.writeFileSync(
+    path.join(tmpHome14, '.workbuddy2api-accounts.json'),
+    JSON.stringify({
+      activeUid: 'u-cn-only',
+      accounts: [
+        {
+          account: { uid: 'u-false-ban', nickname: 'revived' },
+          auth: { realm: 'cn', accessToken: 't1' },
+          disabled: true,
+          disabledReason: '账号异常(11140): {"code":11140,"msg":"The model provider is rate-limiting requests."}',
+          manualDisabled: false
+        }
+      ]
+    }),
+    'utf8'
+  );
+  const store14 = new AccountStore({ dshHome: tmpHome14, skipDiscovery: true });
+  assert.strictEqual(store14.get('u-false-ban').disabled, false, '启动时必须自动平反历史因 11140 限流误封的账号');
+
+  const sched14 = new Scheduler(store14, { dshHome: tmpHome14, maxInFlightCN: 2, maxInFlightGlobal: 2, queueTimeoutMs: 5000 });
+  const acc14 = store14.get('u-false-ban');
+  const leaseA = sched14.acquireLease(acc14);
+  const leaseB = sched14.acquireLease(acc14);
+  assert.strictEqual(sched14.getInFlight('u-false-ban'), 2);
+  sched14.release(acc14, leaseA);
+  sched14.release(acc14, leaseA); // 重复释放同一令牌不得误扣 leaseB 的槽位
+  assert.strictEqual(sched14.getInFlight('u-false-ban'), 1, '同一租约令牌重复 release 必须幂等，不得误减其他并发槽位');
+  sched14.release(acc14, leaseB);
+  assert.strictEqual(sched14.getInFlight('u-false-ban'), 0);
+
+  // 无 Global 账号时调用 global:deepseek-v4.1-flash-sg 必须立即明确报错，绝不空等 5000ms
+  const tStart14 = Date.now();
+  await assert.rejects(
+    () => sched14.executeWithFailover('global:deepseek-v4.1-flash-sg', async () => ({ ok: true })),
+    /未绑定任何国际版/,
+    '无国际版账号时调用 global:*-sg 应明确提示未绑定国际版账号'
+  );
+  assert.ok(Date.now() - tStart14 < 500, '无目标域账号时必须立即失败，不得卡入并发等待队列');
+  sched14.stopAutoRoutines();
+} finally {
+  fs.rmSync(tmpHome14, { recursive: true, force: true });
+}
+console.log('   ✓ 新绑国际版自动激活 Trial、精确小数余额、11140 防误封与幂等租约全部通过');
+
+console.log('\n🎉 所有 34 项自动化全功能验证测试全部通过！');

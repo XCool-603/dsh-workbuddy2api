@@ -316,6 +316,7 @@ export function registerWebRoutes(ctx, deps) {
     }
     try {
       const bal = await client.fetchBalance(account);
+      account.balance = bal;
       balanceCache.set(uid, { data: bal, fetchedAt: Date.now() });
       scheduler.updateAccountCredits(uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt);
       scheduler.reenableIfCredits(uid, bal.remain);
@@ -323,6 +324,13 @@ export function registerWebRoutes(ctx, deps) {
       return bal;
     } catch (err) {
       if (cached) return cached.data;
+      if (account.balance && typeof account.balance.remain === 'number' && !account.balance.error) {
+        return {
+          ...account.balance,
+          stale: true,
+          error: err.message
+        };
+      }
       return {
         remain: 0,
         total: 0,
@@ -513,19 +521,34 @@ export function registerWebRoutes(ctx, deps) {
             }
           };
 
-          try {
-            if (candidate.auth.refreshToken) {
+          let verified = false;
+          if (candidate.auth.refreshToken) {
+            try {
               await client.refreshToken(candidate);
-            } else {
-              await client.fetchBalance(candidate);
+              verified = true;
+            } catch (_) {}
+          }
+          let bal = null;
+          try {
+            bal = await client.fetchBalance(candidate);
+            if (candidate.auth.realm === 'cn' && (!bal || bal.remain <= 0)) {
+              await performCheckin(candidate).catch(() => {});
+              bal = await client.fetchBalance(candidate).catch(() => bal);
             }
-          } catch (e) {
-            await client.fetchBalance(candidate);
+          } catch (balErr) {
+            if (!verified) throw balErr;
+          }
+          if (bal) {
+            candidate.balance = bal;
+            balanceCache.set(candidate.account.uid, { data: bal, fetchedAt: Date.now() });
+            scheduler.updateAccountCredits(candidate.account.uid, bal.remain, bal.expiringRemain, bal.earliestExpireAt);
+            scheduler.reenableIfCredits(candidate.account.uid, bal.remain);
+          } else {
+            invalidateBalance(candidate.account.uid);
           }
 
           store.upsert(candidate);
-          invalidateBalance(candidate.account.uid);
-          sendJson(res, 200, { ok: true, account: candidate });
+          sendJson(res, 200, { ok: true, account: candidate, balance: bal });
         } catch (err) {
           sendJson(res, 400, { ok: false, error: `账号凭证验证失败: ${err.message}` });
         }
@@ -718,7 +741,7 @@ export function registerWebRoutes(ctx, deps) {
       handler: async (req, res) => {
         try {
           const body = await parseJsonBody(req);
-          const flow = await startOAuthFlow(body.realm || 'cn');
+          const flow = await startOAuthFlow(body.realm || 'cn', client);
           sendJson(res, 200, { ok: true, ...flow });
         } catch (err) {
           sendJson(res, 400, { ok: false, error: err.message });
@@ -730,9 +753,21 @@ export function registerWebRoutes(ctx, deps) {
       handler: async (req, res) => {
         try {
           const body = await parseJsonBody(req);
-          const poll = await pollOAuthFlow(body.realm || 'cn', body.state, store);
-          if (poll.success && poll.account?.account?.uid) {
-            invalidateBalance(poll.account.account.uid);
+          const poll = await pollOAuthFlow(body.realm || 'cn', body.state, store, client);
+          const boundUid = poll.account?.uid || poll.account?.account?.uid || '';
+          if (poll.success && boundUid) {
+            if (poll.balance) {
+              balanceCache.set(boundUid, { data: poll.balance, fetchedAt: Date.now() });
+              scheduler.updateAccountCredits(
+                boundUid,
+                poll.balance.remain,
+                poll.balance.expiringRemain,
+                poll.balance.earliestExpireAt
+              );
+              scheduler.reenableIfCredits(boundUid, poll.balance.remain);
+            } else {
+              invalidateBalance(boundUid);
+            }
           }
           sendJson(res, 200, { ok: true, ...poll });
         } catch (err) {
