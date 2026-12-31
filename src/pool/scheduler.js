@@ -9,6 +9,7 @@ import { runTravelForAccount } from '../upstream/travel.js';
 import { claimAllWelfare, claimGift, claimCompensation } from '../upstream/growth.js';
 import { performCheckin } from '../upstream/checkin.js';
 import { claimGlobalTrial } from '../upstream/trial.js';
+import { fetchWithAutoProxy } from '../upstream/proxy-fetch.js';
 import { runAllGrowthTasks, runNightCatTask, isCSTNightWindow } from '../upstream/tasks.js';
 import { runSchoolActivity } from '../upstream/school.js';
 import { getNextMidnightCSTMs } from '../upstream/hint.js';
@@ -1602,9 +1603,10 @@ export class Scheduler {
     if (account.auth?.realm === 'global') {
       try { await claimGlobalTrial(account, this.client); } catch (_) {}
     } else {
-      try { await performCheckin(account); } catch (_) {}
-      try { await claimGift(account); } catch (_) {}
-      try { await claimCompensation(account); } catch (_) {}
+      const proxyFn = (u, o) => fetchWithAutoProxy(u, o, account, this.client);
+      try { await performCheckin(account, proxyFn); } catch (_) {}
+      try { await claimGift(account, proxyFn); } catch (_) {}
+      try { await claimCompensation(account, proxyFn); } catch (_) {}
     }
     try {
       const bal = await this.client.fetchBalance(account);
